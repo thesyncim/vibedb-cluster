@@ -29,6 +29,8 @@ jobs:
       - name: go vet
         run: go vet ./...
       - name: test -race
+        env:
+          CGO_ENABLED: "1"
         run: go test -race -count=1 ./...
       - name: test GOEXPERIMENT=simd
         env:

@@ -5,7 +5,7 @@ This document covers local verification, CI checks, and post-cutover validation 
 ## Environment
 
 - Go 1.27 or newer
-- Pure Go (`CGO_ENABLED=0`)
+- Pure Go (`CGO_ENABLED=0` for builds, non-race tests, and cross-builds; `CGO_ENABLED=1` only when running `go test -race`)
 - Standard Go build cache reported by `go env GOCACHE` (do not override `GOCACHE`)
 - `GOMAXPROCS=2` for local runs
 - `GOFMT="$(go env GOROOT)/bin/gofmt"`
@@ -15,19 +15,18 @@ This document covers local verification, CI checks, and post-cutover validation 
 ```bash
 export GOFMT="$(go env GOROOT)/bin/gofmt"
 export GOMAXPROCS=2
-export CGO_ENABLED=0
 
 # Formatting
 test -z "$($GOFMT -l .)"
 
-# Static checks
-go vet ./...
+# Static checks (pure Go, zero CGO)
+CGO_ENABLED=0 go vet ./...
 
-# Unit and race tests
-go test -race -count=1 ./...
+# Race tests (Go's race detector requires CGO_ENABLED=1)
+CGO_ENABLED=1 go test -race -count=1 ./...
 
-# SIMD experiment tests
-GOEXPERIMENT=simd go test -count=1 ./...
+# SIMD experiment tests (pure Go, zero CGO)
+CGO_ENABLED=0 GOEXPERIMENT=simd go test -count=1 ./...
 ```
 
 For hot-path changes, include allocation benchmarks:
@@ -52,7 +51,7 @@ CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./...
 
 ## Post-Cutover Checklist (`v0.1.0`)
 
-After running `promote_pkg.py` and `extract_cluster.py`:
+After running `extract_cluster.py`:
 
 1. Replace the `github.com/thesyncim/vibedb` placeholder version in `go.mod` with the tagged core commit version.
 2. Run `go mod tidy` and verify `go.sum` is committed cleanly.

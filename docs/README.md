@@ -9,7 +9,7 @@ Documentation index for `github.com/thesyncim/vibedb-cluster`.
 
 ## Stage 4B Extraction Notes
 
-1. `github.com/thesyncim/vibedb` promotes shared `internal/*` packages to `pkg/*`.
-2. This repository receives the 10 top-level cluster packages and 65 cluster `internal/*` entries (63 present on `origin/main` `88c3c955f` plus 2 in-flight `repldriver` and `repldriver/schemaddl`), with optional test/bench/tool packages controlled by `--include-test-tools`. Imports are rewritten to target `github.com/thesyncim/vibedb/pkg/*` and `github.com/thesyncim/vibedb-cluster/...`.
+1. `github.com/thesyncim/vibedb` (`origin/main` `bff3e06ac`) has already promoted all 8 base roots plus `hlc` (`dbimage`, `dbjob`, `filterterm`, `hlc`, `imageblock`, `rowkey`, `stmt`, `storeio` including `storeio/zerospan`, and `tableaccess`) from `internal/*` to `pkg/*`.
+2. This repository receives the 11 top-level cluster packages (including `clusterdriver`) and 65 cluster `internal/*` entries (including all 6 `repldriver` packages), with optional test/bench/tool packages controlled by `--include-test-tools`. Imports are rewritten to target `github.com/thesyncim/vibedb/pkg/*` and `github.com/thesyncim/vibedb-cluster/...`.
 3. The `github.com/thesyncim/vibedb` placeholder in `go.mod` is replaced with the tagged core commit version, followed by `go mod tidy` and `go.sum` generation.
 4. Cluster design, operations, and workflow documentation migrated from `github.com/thesyncim/vibedb` should be indexed here after extraction.
