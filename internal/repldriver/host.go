@@ -2,8 +2,8 @@ package repldriver
 
 import (
 	"encoding/json"
-	"errors"
 
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -11,24 +11,24 @@ import (
 // time in routing.go) without requiring untagged callers to import distribution.
 const ClusterKeyspaceWidth = 8
 
-// Sentinel errors shared between repldriver and sql/driver (!norepl builds
-// alias these vars directly so errors.Is preserves exact pointer identity).
+// Sentinel errors shared between repldriver and sql/driver (aliased directly
+// so errors.Is preserves exact pointer identity).
 var (
 	// ErrCrossShardWrite reports a multi-row INSERT whose rows do not all route
 	// to one physical shard.
-	ErrCrossShardWrite = errors.New("vibedb: cross-shard write unsupported")
+	ErrCrossShardWrite = sqldriver.ErrCrossShardWrite
 	// ErrShardKeyImmutable reports a whole-document UPDATE whose replacement would
 	// move a row to a different shard by changing a shard-key column.
-	ErrShardKeyImmutable = errors.New("vibedb: shard key is immutable")
+	ErrShardKeyImmutable = sqldriver.ErrShardKeyImmutable
 	// ErrScatterWrite reports a distributed UPDATE or DELETE whose predicate does
 	// not resolve to exactly one physical shard.
-	ErrScatterWrite = errors.New("vibedb: write does not resolve to a single shard")
+	ErrScatterWrite = sqldriver.ErrScatterWrite
 	// ErrShardKeyNotLocal reports a placed table whose primary or unique key does
 	// not contain every shard-key column.
-	ErrShardKeyNotLocal = errors.New("vibedb: unique or primary key does not contain every shard-key column")
+	ErrShardKeyNotLocal = sqldriver.ErrShardKeyNotLocal
 	// ErrReplicatedApplyMismatch reports an incompatible replicated apply profile
 	// or invalid startup policy.
-	ErrReplicatedApplyMismatch = errors.New("vibedb: replicated apply profile mismatch")
+	ErrReplicatedApplyMismatch = sqldriver.ErrReplicatedApplyMismatch
 )
 
 // IndexMetaView is the immutable read-only projection of a table index needed

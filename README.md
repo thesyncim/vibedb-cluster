@@ -4,7 +4,7 @@ Distributed clustering, Raft replication, sharding, gateway routing, online sche
 
 ## Status
 
-Scaffold ready for `v0.1.0` Stage 4B cutover (aligned to `vibedb` `origin/main` `bff3e06ac`). Package extraction from `github.com/thesyncim/vibedb` runs via `extract_cluster.py`, after which the `github.com/thesyncim/vibedb` placeholder in `go.mod` is updated to the tagged core commit and `go mod tidy` is run.
+`v0.1.0` owns the extracted distributed cluster runtime, gateway, shard, operator, and qualification binaries built on `github.com/thesyncim/vibedb`. The module is pure Go (`CGO_ENABLED=0` for production builds) with zero imports of `github.com/thesyncim/vibedb/internal/*`.
 
 ## Scope
 

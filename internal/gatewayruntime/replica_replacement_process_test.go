@@ -906,8 +906,14 @@ func buildDevClusterBinaries(t testing.TB, root string) (cli, shard string) {
 
 func replicaProcessBuild(t testing.TB, ctx context.Context, output, pkg string) {
 	t.Helper()
+	root := replicaProcessModuleRoot(t)
+	if strings.HasPrefix(pkg, "./") {
+		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(pkg, "./")))); os.IsNotExist(err) {
+			t.Skipf("skipping dev CLI process test: package %s is not present in this repository", pkg)
+		}
+	}
 	command := exec.CommandContext(ctx, "go", "build", "-trimpath", "-o", output, pkg)
-	command.Dir = replicaProcessModuleRoot(t)
+	command.Dir = root
 	if raw, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("build %s: %v\n%s", pkg, err, raw)
 	}
