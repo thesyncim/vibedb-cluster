@@ -9,7 +9,6 @@ import (
 	"github.com/thesyncim/vibedb-cluster/internal/raftauthority"
 	"github.com/thesyncim/vibedb-cluster/internal/raftmember"
 	"github.com/thesyncim/vibedb-cluster/internal/raftmodel"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 type pointAdmissionRuntime struct {
@@ -84,7 +83,7 @@ type pointAdmissionSchemaRuntime struct {
 }
 
 func (runtime *pointAdmissionSchemaRuntime) InstallSQLGeneration(
-	*sqldriver.Database,
+	*clusterdriver.Database,
 	*clusterdriver.ReplicatedApply,
 	clusterdriver.ReplicatedShardStoreIdentity,
 	clusterdriver.ReplicatedApplyIdentity,

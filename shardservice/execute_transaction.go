@@ -607,6 +607,7 @@ func transactionError(err error) *ShardResponse {
 		errors.Is(err, distributedtxn.ErrJournalBusy) ||
 		errors.Is(err, distributedtxn.ErrInvalidState) ||
 		errors.Is(err, sqldriver.ErrTransactionConflict) ||
+		errors.Is(err, sqldriver.ErrDistributedTransactionConflict) ||
 		errors.Is(err, clusterdriver.ErrDistributedTransactionConflict) {
 		return NewErrorResponse(ErrorTransactionConflict, err.Error())
 	}

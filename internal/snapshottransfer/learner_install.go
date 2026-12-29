@@ -254,6 +254,9 @@ func InstallPublishedLearner(plan LearnerInstallPlan) (raftmember.RuntimeIdentit
 	if err = learnerInstallFault(learnerInstallAfterWAL); err != nil {
 		return raftmember.RuntimeIdentity{}, err
 	}
+	if _, err = activation.Apply.InstallSnapshot(activation.SnapshotBase); err != nil {
+		return raftmember.RuntimeIdentity{}, err
+	}
 	runtime, err := raftmember.AdoptPipelinedStagedRuntime(
 		wal, plan.Database, activation.Apply, plan.Descriptor.TargetIncarnation,
 	)

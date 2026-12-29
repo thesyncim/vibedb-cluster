@@ -8,6 +8,7 @@ import (
 	"math/bits"
 	"slices"
 
+	"github.com/thesyncim/vibecodec/alp"
 	"github.com/thesyncim/vibedb/pkg/storeio"
 )
 
@@ -50,13 +51,14 @@ var (
 // StreamDictScratch holds caller-owned reusable buffers so repeated frame
 // encoding and decoding allocate zero heap bytes once warm.
 type StreamDictScratch struct {
-	ids       []uint32
-	structSc  storeio.StructuralScratch
-	structCol storeio.StructuralColumn
-	structBuf []byte
-	alpSc     storeio.ALPScratch
-	alpView   storeio.ALPView
-	alpSpans  []storeio.ColumnSpan
+	ids         []uint32
+	structSc    storeio.StructuralScratch
+	structCol   storeio.StructuralColumn
+	structBuf   []byte
+	alpSc       storeio.ALPScratch
+	alpView     storeio.ALPView
+	alpRawView  alp.ALPView
+	alpRawSpans []alp.ColumnSpan
 }
 
 // StreamDictEncoder maintains an append-only, content-deduplicated dictionary
@@ -610,27 +612,48 @@ func DecodeALPFloat64WireInto(dst []float64, frame []byte, sc *StreamDictScratch
 	return out, v.Mode(), nil
 }
 
+func openALPWireRaw(frame []byte, dst *alp.ALPView) (uint8, error) {
+	if dst == nil {
+		return 0, ErrStreamDictCorrupt
+	}
+	kind, hdrRows, body, err := parseCSW1Header(frame)
+	if err != nil || (kind != CSWKindALPFloat64 && kind != CSWKindALPDecimal) {
+		return 0, ErrStreamDictCorrupt
+	}
+	rest, err := alp.OpenALP(body, dst)
+	if err != nil || len(rest) != 0 || dst.Rows() != hdrRows {
+		return 0, ErrStreamDictCorrupt
+	}
+	if kind == CSWKindALPFloat64 && dst.Mode() >= alp.ALPModeDecimalRaw {
+		return 0, ErrStreamDictCorrupt
+	}
+	if kind == CSWKindALPDecimal && dst.Mode() < alp.ALPModeDecimalRaw {
+		return 0, ErrStreamDictCorrupt
+	}
+	return kind, nil
+}
+
 // DecodeALPDecimalWireInto validates a CSW1+ALP1 exact decimal wire frame and
 // decodes byte-for-byte JSON decimal spellings into dstBytes/dstRows (0 allocs warm).
 func DecodeALPDecimalWireInto(dstBytes []byte, dstRows [][]byte, frame []byte, sc *StreamDictScratch) ([]byte, [][]byte, storeio.ALPMode, error) {
-	var localView storeio.ALPView
+	var localView alp.ALPView
 	var localSc storeio.ALPScratch
-	var localSpans []storeio.ColumnSpan
+	var localSpans []alp.ColumnSpan
 	v := &localView
 	asc := &localSc
 	spans := localSpans
 	if sc != nil {
-		v = &sc.alpView
+		v = &sc.alpRawView
 		asc = &sc.alpSc
-		spans = sc.alpSpans[:0]
+		spans = sc.alpRawSpans[:0]
 	}
-	kind, err := OpenALPWire(frame, v)
+	kind, err := openALPWireRaw(frame, v)
 	if err != nil || kind != CSWKindALPDecimal {
 		return dstBytes[:0], dstRows[:0], 0, ErrStreamDictCorrupt
 	}
 	dstBytes, spans, err = v.DecodeAllALPDecimalStringsInto(dstBytes[:0], spans, asc)
 	if sc != nil {
-		sc.alpSpans = spans
+		sc.alpRawSpans = spans
 	}
 	if err != nil {
 		return dstBytes[:0], dstRows[:0], 0, ErrStreamDictCorrupt
@@ -643,7 +666,7 @@ func DecodeALPDecimalWireInto(dstBytes []byte, dstRows [][]byte, frame []byte, s
 	for i, sp := range spans {
 		dstRows[i] = dstBytes[sp.Start:sp.End:sp.End]
 	}
-	return dstBytes, dstRows, v.Mode(), nil
+	return dstBytes, dstRows, storeio.ALPMode(v.Mode()), nil
 }
 
 // --- Tight bit packing (LSB-first uint64 accumulator, zero allocs) ---

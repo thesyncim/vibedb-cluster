@@ -11,7 +11,6 @@ import (
 	"github.com/thesyncim/vibedb-cluster/internal/raftmember"
 	"github.com/thesyncim/vibedb-cluster/internal/raftmodel"
 	"github.com/thesyncim/vibedb-cluster/internal/rf3testfixture"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -77,7 +76,7 @@ func TestRF3DiagnosticRealApplyCurrentSchemaAndDynamicCoverage(t *testing.T) {
 	if base.Binding.Authority.SchemaGeneration != 2 || applyID.Equal(f.applies[0]) {
 		t.Fatal("fixture did not recover the committed successor schema")
 	}
-	if _, err := source.ResourceStats(); !errors.Is(err, sqldriver.ErrReplicatedApplyClosed) {
+	if _, err := source.ResourceStats(); !errors.Is(err, clusterdriver.ErrReplicatedApplyClosed) {
 		t.Fatalf("prepared predecessor remains live: %v", err)
 	}
 	neighborWAL, _ := f.store.GroupByID(f.boots[1].Descriptor.GroupID)

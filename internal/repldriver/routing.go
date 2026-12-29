@@ -491,6 +491,9 @@ func scalarFromValue(value any) (distribution.Scalar, bool, error) {
 }
 
 func scalarFromValueScratch(value any, numBuf *[]byte, borrowBytes bool) (distribution.Scalar, bool, error) {
+	if !borrowBytes {
+		numBuf = nil
+	}
 	switch v := value.(type) {
 	case string:
 		return distribution.NewString(v), true, nil
@@ -504,7 +507,10 @@ func scalarFromValueScratch(value any, numBuf *[]byte, borrowBytes bool) (distri
 		if !ok {
 			return distribution.Scalar{}, false, errors.New("raw routing scalar is not a JSON number")
 		}
-		return numberScalar(byteview.String(spelling))
+		if borrowBytes {
+			return numberScalar(byteview.String(spelling))
+		}
+		return numberScalar(string(spelling))
 	case *string:
 		if v == nil {
 			return distribution.Scalar{}, false, nil

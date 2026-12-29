@@ -342,10 +342,15 @@ func (a *ReplicatedApply) Close() error {
 
 // Applied implements replapply.StateMachine.
 func (a *ReplicatedApply) Applied() uint64 {
-	v, _ := replapply.ApplyRead(a.replApplyHost(), false, func() (uint64, error) {
-		return a.machine.Applied(), nil
-	})
-	return v
+	if a == nil || a.database == nil {
+		return 0
+	}
+	a.database.RLock()
+	defer a.database.RUnlock()
+	if a.checkLocked() != nil {
+		return 0
+	}
+	return a.machine.Applied()
 }
 
 func (a *ReplicatedApply) contentUnchangedSince(cut uint64) bool {
@@ -359,10 +364,15 @@ func (a *ReplicatedApply) contentUnchangedSince(cut uint64) bool {
 
 // ContentApplied returns the cut a schema target should be built at when none was given.
 func (a *ReplicatedApply) ContentApplied() uint64 {
-	v, _ := replapply.ApplyRead(a.replApplyHost(), false, func() (uint64, error) {
-		return a.machine.ContentApplied(), nil
-	})
-	return v
+	if a == nil || a.database == nil {
+		return 0
+	}
+	a.database.RLock()
+	defer a.database.RUnlock()
+	if a.checkLocked() != nil {
+		return 0
+	}
+	return a.machine.ContentApplied()
 }
 
 // SessionCapacityState returns the replicated session counters of the published state.
@@ -380,18 +390,28 @@ func (a *ReplicatedApply) SessionCapacityState() (replapply.SessionCapacityState
 
 // CheckpointAppliedIndex is the authenticated durable apply cut supplied to Raft WAL retention.
 func (a *ReplicatedApply) CheckpointAppliedIndex() uint64 {
-	v, _ := replapply.ApplyRead(a.replApplyHost(), false, func() (uint64, error) {
-		return a.machine.CheckpointAppliedIndex(), nil
-	})
-	return v
+	if a == nil || a.database == nil {
+		return 0
+	}
+	a.database.RLock()
+	defer a.database.RUnlock()
+	if a.checkLocked() != nil {
+		return 0
+	}
+	return a.machine.CheckpointAppliedIndex()
 }
 
 // Published implements replapply.StateMachine.
 func (a *ReplicatedApply) Published() replapply.Publication {
-	v, _ := replapply.ApplyRead(a.replApplyHost(), false, func() (replapply.Publication, error) {
-		return a.machine.Published(), nil
-	})
-	return v
+	if a == nil || a.database == nil {
+		return replapply.Publication{}
+	}
+	a.database.RLock()
+	defer a.database.RUnlock()
+	if a.checkLocked() != nil {
+		return replapply.Publication{}
+	}
+	return a.machine.Published()
 }
 
 // DurabilityStats returns detached physical checkpoint-group counters.

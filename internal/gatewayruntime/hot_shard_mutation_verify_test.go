@@ -312,7 +312,7 @@ func hotMutationVerifyPersistedGlobalIndex(t *testing.T, session *sqldriver.Sess
 			t.Fatal(err)
 		}
 		var actual []string
-		err = session.LookupGlobalIndex(t.Context(), "messages_email", 41, 7, key, 1, true, 2, 4096, func(raw []byte) error {
+		err = clusterdriver.LookupGlobalIndex(session, t.Context(), "messages_email", 41, 7, key, 1, true, 2, 4096, func(raw []byte) error {
 			var locator []string
 			if err := vibejson.Unmarshal(raw, &locator); err != nil {
 				return err

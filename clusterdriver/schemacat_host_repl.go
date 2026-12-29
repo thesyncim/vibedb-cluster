@@ -200,6 +200,23 @@ func (h schemaCatTransitionHost) ReadTransitionSourceLocked(sourceApplied uint64
 		SourceCanonical:     canonical,
 	}, nil
 }
+func (h schemaCatTransitionHost) ReadTransitionAliasSourceLocked() (schemacat.TransitionSourceState, error) {
+	d := h.a.database
+	bound, err := driver.CatalogHostSizeUpperBound(d.Catalog())
+	if err != nil {
+		return schemacat.TransitionSourceState{}, err
+	}
+	canonical, err := driver.AppendCatalogHostJSON(make([]byte, 0, bound), d.Catalog())
+	if err != nil {
+		return schemacat.TransitionSourceState{}, err
+	}
+	return schemacat.TransitionSourceState{
+		DataDir:         d.DataDir(),
+		Path:            d.Path(),
+		Applied:         h.a.machine.Applied(),
+		SourceCanonical: canonical,
+	}, nil
+}
 func (h schemaCatTransitionHost) VerifySourceCatalogMatchesLocked(sourceRaw []byte, expectedFrom schemacat.Binding, expectedManifest [32]byte) error {
 	h.a.database.RLock()
 	base := *catalogHostReplicatedShardStore(h.a.database.Catalog())

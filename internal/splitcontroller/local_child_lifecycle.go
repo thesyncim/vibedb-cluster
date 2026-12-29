@@ -386,6 +386,9 @@ func (l *LocalChildLifecycle) ExecuteAdoptChildRuntime(
 		if err != nil {
 			return err
 		}
+		if _, err = l.activation.Apply.InstallSnapshot(l.activation.SnapshotBase); err != nil {
+			return err
+		}
 		var persistence *raftmember.NodeRuntimePersistence
 		persistence, err = raftmember.BindNodeRuntimePersistence(
 			l.options.NodeStore, l.options.NodeSequencer, identity,
@@ -410,6 +413,9 @@ func (l *LocalChildLifecycle) ExecuteAdoptChildRuntime(
 			}
 		}
 	} else {
+		if _, err = l.activation.Apply.InstallSnapshot(l.activation.SnapshotBase); err != nil {
+			return err
+		}
 		runtime, err = raftmember.AdoptPipelinedRuntime(l.wal, l.options.Database, l.activation.Apply)
 		if err != nil {
 			if runtime != nil {

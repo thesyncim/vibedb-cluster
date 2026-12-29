@@ -12,7 +12,6 @@ import (
 	"github.com/thesyncim/vibedb-cluster/internal/raftmodel"
 	"github.com/thesyncim/vibedb-cluster/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/pkg/hlc"
-	"github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibekit/nodemem"
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -186,7 +185,7 @@ func (runtime *fakeRuntime) QuiesceSQLGeneration() error {
 	return nil
 }
 func (runtime *fakeRuntime) InstallSQLGeneration(
-	*driver.Database,
+	*clusterdriver.Database,
 	*clusterdriver.ReplicatedApply,
 	clusterdriver.ReplicatedShardStoreIdentity,
 	clusterdriver.ReplicatedApplyIdentity,

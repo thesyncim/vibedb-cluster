@@ -167,7 +167,7 @@ func (fixture *durableRF3ExternalFixture) verifyRecoveredMultiRelationRoot(t *te
 				t.Fatal(err)
 			}
 			var actual []string
-			err = session.LookupGlobalIndex(t.Context(), indexTable, indexID, 1, key, 1, true, 2, 4096,
+			err = clusterdriver.LookupGlobalIndex(session, t.Context(), indexTable, indexID, 1, key, 1, true, 2, 4096,
 				func(locator []byte) error {
 					var values []string
 					if err := vibejson.Unmarshal(locator, &values); err != nil || len(values) != 1 {

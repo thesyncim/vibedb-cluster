@@ -67,6 +67,7 @@ type TransitionHost interface {
 	RUnlock()
 	CheckLocked() error
 	ReadTransitionSourceLocked(sourceApplied uint64) (TransitionSourceState, error)
+	ReadTransitionAliasSourceLocked() (TransitionSourceState, error)
 	VerifySourceCatalogMatchesLocked(sourceRaw []byte, expectedFrom replicatedstate.Binding, expectedManifest [sha256.Size]byte) error
 	ObserveSchemaTransitionAlias(local, committed []byte) (uint64, bool, error)
 }
@@ -186,7 +187,7 @@ func AppendTransitionAlias(
 	err = host.CheckLocked()
 	var src TransitionSourceState
 	if err == nil {
-		src, err = host.ReadTransitionSourceLocked(proof.SourceApplied)
+		src, err = host.ReadTransitionAliasSourceLocked()
 	}
 	host.RUnlock()
 	if err != nil || src.Applied != expectedApplied {

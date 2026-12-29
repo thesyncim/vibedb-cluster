@@ -108,7 +108,7 @@ func TestGroupInstallerBuildsAndRecoversThreeAuthorityFreeRoots(t *testing.T) {
 }
 
 type heldReplica struct {
-	database   *sqldriver.Database
+	database   *clusterdriver.Database
 	identity   clusterdriver.ReplicatedShardStoreIdentity
 	options    clusterdriver.ReplicatedApplyOptions
 	bootstrap  *pb.Snapshot
@@ -221,7 +221,7 @@ func restoreSourceArtifact(t *testing.T) ([]byte, replicatedstate.SnapshotArtifa
 	}
 }
 
-func newBoundRoot(path string, binding clusterdriver.ReplicatedShardStoreBinding, bundle bool) (*sqldriver.Database, error) {
+func newBoundRoot(path string, binding clusterdriver.ReplicatedShardStoreBinding, bundle bool) (*clusterdriver.Database, error) {
 	database, err := clusterdriver.InitializeShardStore(path, clusterdriver.ShardStoreBinding{
 		Distribution:         distribution.DistributionName(binding.Distribution),
 		Shard:                distribution.ShardID(binding.Shard),
@@ -258,7 +258,7 @@ func newBoundRoot(path string, binding clusterdriver.ReplicatedShardStoreBinding
 	return database, nil
 }
 
-func bindBundle(database *sqldriver.Database, binding clusterdriver.ReplicatedShardStoreBinding) (
+func bindBundle(database *clusterdriver.Database, binding clusterdriver.ReplicatedShardStoreBinding) (
 	clusterdriver.ReplicatedShardStoreIdentity, error,
 ) {
 	return database.BindReplicatedShardStoreBundle(

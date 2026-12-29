@@ -11,7 +11,6 @@ import (
 	"github.com/thesyncim/vibedb-cluster/internal/raftauthority"
 	"github.com/thesyncim/vibedb-cluster/internal/raftmember"
 	"github.com/thesyncim/vibedb-cluster/internal/raftmodel"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -200,7 +199,7 @@ func (r *fakeReadAuthoritySnapshotRuntime) QuiesceSQLGeneration() error {
 }
 
 func (r *fakeReadAuthoritySnapshotRuntime) InstallSQLGeneration(
-	*sqldriver.Database,
+	*clusterdriver.Database,
 	*clusterdriver.ReplicatedApply,
 	clusterdriver.ReplicatedShardStoreIdentity,
 	clusterdriver.ReplicatedApplyIdentity,

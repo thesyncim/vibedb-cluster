@@ -3,7 +3,6 @@ package raftmember
 import (
 	"bytes"
 	"errors"
-	"os"
 	goruntime "runtime"
 	"strconv"
 	"sync"
@@ -329,25 +328,35 @@ func (c *liveCluster) awaitGeneration(m *liveMember, want uint64) {
 		m.runtime.walGeneration.state, want)
 }
 
-// TestWALMaintenanceSealOffLaneKeepsLeadership blocks the capture's seal in
-// its durability barrier (holding the SQL and checkpoint-group locks) and
-// proves that the leader's lane keeps ticking and heartbeating for many
-// election timeouts, that no election happens, and that the generation then
-// completes. Before the fix the seal ran inside Tick on the lane.
+// TestWALMaintenanceSealOffLaneKeepsLeadership blocks the capture step before
+// its seal releases the apply gate and proves that the leader's lane keeps
+// ticking and heartbeating for many election timeouts, that no election
+// happens, and that the generation then completes. Before the fix the seal
+// ran inside Tick on the lane.
+//
+// WAL-backed checkpoint groups publish through the exact-root vector store
+// rather than calling SetCheckpointCertificateSyncForTesting, so the test
+// blocks the worker in walGenerationCapture before Sealed opens the gate.
 func TestWALMaintenanceSealOffLaneKeepsLeadership(t *testing.T) {
 	cluster := newLiveCluster(t, 120)
 	leader := cluster.elect()
-	cluster.configureMaintenance(3)
 	before := generationNumber(t, leader)
 	seam := newBlockingSeam(cluster.lane, leader)
-	leader.fixture.apply.SetCheckpointCertificateSyncForTesting(func(file *os.File) error {
-		seam.hit()
-		return file.Sync()
-	})
+	previous := walGenerationCapture
+	walGenerationCapture = func(
+		apply *clusterdriver.ReplicatedApply, options clusterdriver.WALBaseCaptureOptions,
+	) (*clusterdriver.WALBasePreparation, error) {
+		if apply == leader.fixture.apply {
+			seam.hit()
+		}
+		return previous(apply, options)
+	}
 	t.Cleanup(func() {
 		seam.open()
-		leader.fixture.apply.SetCheckpointCertificateSyncForTesting(nil)
+		cluster.stopMaintenance()
+		walGenerationCapture = previous
 	})
+	cluster.configureMaintenance(3)
 	cluster.awaitWorker(seam)
 	if !leader.runtime.ApplyGated() {
 		t.Fatal("apply gate is open while the seal holds the SQL owner")
@@ -410,17 +419,23 @@ func TestWALMaintenanceSettleOffLaneKeepsLeadership(t *testing.T) {
 func TestWALMaintenanceDiscardsCandidateWhenAuthorityMoves(t *testing.T) {
 	cluster := newLiveCluster(t, 122)
 	leader := cluster.elect()
-	cluster.configureMaintenance(3)
 	before := generationNumber(t, leader)
 	seam := newBlockingSeam(cluster.lane, leader)
-	leader.fixture.apply.SetCheckpointCertificateSyncForTesting(func(file *os.File) error {
-		seam.hit()
-		return file.Sync()
-	})
+	previous := walGenerationCapture
+	walGenerationCapture = func(
+		apply *clusterdriver.ReplicatedApply, options clusterdriver.WALBaseCaptureOptions,
+	) (*clusterdriver.WALBasePreparation, error) {
+		if apply == leader.fixture.apply {
+			seam.hit()
+		}
+		return previous(apply, options)
+	}
 	t.Cleanup(func() {
 		seam.open()
-		leader.fixture.apply.SetCheckpointCertificateSyncForTesting(nil)
+		cluster.stopMaintenance()
+		walGenerationCapture = previous
 	})
+	cluster.configureMaintenance(3)
 	cluster.awaitWorker(seam)
 	successor := cluster.members[1]
 	if successor == leader {

@@ -138,6 +138,7 @@ type coordinatorDistCBOScratch struct {
 	groupNames [8]distribution.DistributionName
 	edgesBuf   [16]DistJoinEdge
 	colKeysBuf [32]coordinatorDistColKey
+	ptrBuf     [128]byte
 }
 
 func (sc *coordinatorDistCBOScratch) resetForPool() bool {
@@ -314,7 +315,7 @@ func (snap *Snapshot) planCoordinatorDistributedPhysicalJoin(
 		rIdx := int(edges[i].Right)
 		if lCol := colKeys[edges[i].LeftColID-1].col; lCol != "" {
 			if ts, ok := snap.Statistics(stmt.From[lIdx].Name); ok {
-				if cs, ok := ts.Column("/" + lCol); ok {
+				if cs, ok := lookupColumnStatByName(ts, lCol, &sc.ptrBuf); ok {
 					if ndv := cs.Distinct().Normalize(0).Value; ndv > 0 {
 						rels[lIdx].Placement.JoinKeyNDV = uint64(max(1, math.Round(ndv)))
 					}
@@ -323,7 +324,7 @@ func (snap *Snapshot) planCoordinatorDistributedPhysicalJoin(
 		}
 		if rCol := colKeys[edges[i].RightColID-1].col; rCol != "" {
 			if ts, ok := snap.Statistics(stmt.From[rIdx].Name); ok {
-				if cs, ok := ts.Column("/" + rCol); ok {
+				if cs, ok := lookupColumnStatByName(ts, rCol, &sc.ptrBuf); ok {
 					if ndv := cs.Distinct().Normalize(0).Value; ndv > 0 {
 						rels[rIdx].Placement.JoinKeyNDV = uint64(max(1, math.Round(ndv)))
 					}
@@ -345,6 +346,15 @@ func (snap *Snapshot) planCoordinatorDistributedPhysicalJoin(
 
 func queryengineCaps(rowBytes uint32) queryengine.CBOStorageCaps {
 	return queryengine.CBOStorageCaps{RowBytes: rowBytes}
+}
+
+func lookupColumnStatByName(ts TableStatistic, col string, buf *[128]byte) (queryplanner.ColumnStatistic, bool) {
+	if len(col) < len(buf) {
+		buf[0] = '/'
+		copy(buf[1:], col)
+		return ts.Column(byteview.String(buf[:1+len(col)]))
+	}
+	return ts.Column("/" + col)
 }
 
 // planCoordinatorTwoStageAgg reports whether stmt is eligible for SD2

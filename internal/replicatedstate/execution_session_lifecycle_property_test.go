@@ -201,7 +201,7 @@ func TestExecutionSessionLapseCounterRandomWalkAcrossReopen(t *testing.T) {
 	seeds := 24
 	steps := 140
 	if testing.Short() {
-		seeds, steps = 4, 60
+		seeds, steps = 12, 100
 	}
 	for seed := 0; seed < seeds; seed++ {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
