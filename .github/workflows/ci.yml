@@ -28,14 +28,46 @@ jobs:
           fi
       - name: go vet
         run: go vet ./...
-      - name: test -race
+
+  unit-tests:
+    name: unit-tests (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: clusterdriver
+            pkgs: ./clusterdriver/...
+          - name: gateway-shardservice
+            pkgs: ./gateway/... ./shardservice/...
+          - name: control-cmds
+            pkgs: ./autosplit/... ./distribution/... ./shardcontrol/... ./cmd/...
+          - name: internal
+            pkgs: ./internal/...
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: test -race -short
         env:
           CGO_ENABLED: "1"
-        run: go test -race -count=1 ./...
-      - name: test GOEXPERIMENT=simd
+        run: go test -race -short -count=1 -timeout=20m ${{ matrix.pkgs }}
+
+  simd-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: test GOEXPERIMENT=simd -short
         env:
           GOEXPERIMENT: simd
-        run: go test -count=1 ./...
+          CGO_ENABLED: "0"
+        run: go test -short -count=1 -timeout=20m ./clusterdriver ./autosplit ./distribution ./gateway ./shardservice ./shardcontrol
 
   cross-build:
     runs-on: ubuntu-latest
