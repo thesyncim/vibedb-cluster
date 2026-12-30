@@ -18,5 +18,8 @@ command.
   its root, non-internal library packages, and `pkg/*` packages. Never import
   `github.com/thesyncim/vibedb/internal/*`.
 - **Commit identity:** Author commits as `Marcelo Pires <thesyncim@gmail.com>`.
-- **Documentation:** Keep local Markdown links valid and avoid network calls
-  in doc checks.
+- **Documentation:** Always keep documentation and Markdown files strictly in
+  sync with the current live codebase; no changelogs, superseded specs,
+  migration narratives, historical commentary, or filler. Update or remove
+  stale docs in the same change, keep local Markdown links valid, and avoid
+  network calls in doc checks.

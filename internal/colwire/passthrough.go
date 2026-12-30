@@ -119,6 +119,7 @@ type PassthroughDecoder struct {
 	MaxBytes int
 
 	rows          int
+	physRows      int
 	skipRows      int
 	keepMask      []byte
 	numCols       int
@@ -132,10 +133,15 @@ type PassthroughDecoder struct {
 	colMaskModes  []storeio.RawColMaskMode
 	colMasks      [][]byte
 	filterScratch []uint32
+	countScratch  []uint32
 }
 
 // Rows returns the emitted row count of the last decoded frame.
 func (d *PassthroughDecoder) Rows() int { return d.rows }
+
+// PhysicalRows returns the physical row count stored in the last decoded frame
+// before any slice, limit, or keep-mask selection is applied.
+func (d *PassthroughDecoder) PhysicalRows() int { return d.physRows }
 
 // SkipRows returns the leading skipped row count for a sliced boundary frame.
 func (d *PassthroughDecoder) SkipRows() int { return d.skipRows }
@@ -159,6 +165,7 @@ func (d *PassthroughDecoder) Release() {
 	}
 	clear(d.colMasks[:len(d.colMasks)])
 	d.rows = 0
+	d.physRows = 0
 	d.skipRows = 0
 	d.keepMask = nil
 	d.numCols = 0
@@ -260,6 +267,7 @@ func (d *PassthroughDecoder) Decode(src []byte) ([]byte, error) {
 		if err := d.decodeMasked(body, ncols, int(rows)); err != nil {
 			return nil, err
 		}
+		d.physRows = int(rows)
 		d.skipRows = skipRows
 		d.keepMask = keepMask
 		d.rows = takeRows
@@ -268,6 +276,7 @@ func (d *PassthroughDecoder) Decode(src []byte) ([]byte, error) {
 		if err := d.decodeMultiShape(body, ncols, int(rows)); err != nil {
 			return nil, err
 		}
+		d.physRows = int(rows)
 		d.skipRows = skipRows
 		d.keepMask = keepMask
 		d.rows = takeRows
@@ -303,6 +312,7 @@ func (d *PassthroughDecoder) Decode(src []byte) ([]byte, error) {
 		d.Release()
 		return nil, ErrCorrupt
 	}
+	d.physRows = int(rows)
 	d.skipRows = skipRows
 	d.keepMask = keepMask
 	d.rows = takeRows
@@ -366,9 +376,17 @@ func (d *PassthroughDecoder) DecodeToBlocks(dst []storeio.ColumnBlock, ws *Passt
 		}
 		var nulls []uint64
 		count := d.rows
+		denseStart := d.skipRows
+		denseEnd := d.skipRows + count
 		if masked && d.colMaskModes[i] == storeio.RawColMasked {
-			count = d.cols[i].Rows()
 			mask := d.colMasks[i]
+			if d.skipRows == 0 && count == d.physRows {
+				denseStart = 0
+				denseEnd = d.cols[i].Rows()
+			} else {
+				denseStart = countBitsRange(mask, 0, d.skipRows)
+				denseEnd = denseStart + countBitsRange(mask, d.skipRows, d.skipRows+count)
+			}
 			words := (d.rows + 63) / 64
 			if cap(ws.nulls[i]) < words {
 				nulls = make([]uint64, words)
@@ -377,12 +395,22 @@ func (d *PassthroughDecoder) DecodeToBlocks(dst []storeio.ColumnBlock, ws *Passt
 			}
 			for w := range words {
 				var present uint64
-				off := w * 8
-				if off+8 <= len(mask) {
-					present = binary.LittleEndian.Uint64(mask[off:])
+				if d.skipRows == 0 {
+					off := w * 8
+					if off+8 <= len(mask) {
+						present = binary.LittleEndian.Uint64(mask[off:])
+					} else {
+						for j := off; j < len(mask); j++ {
+							present |= uint64(mask[j]) << uint((j-off)*8)
+						}
+					}
 				} else {
-					for j := off; j < len(mask); j++ {
-						present |= uint64(mask[j]) << uint((j-off)*8)
+					bitBase := d.skipRows + w*64
+					bitEnd := min(bitBase+64, d.skipRows+count)
+					for bit := bitBase; bit < bitEnd; bit++ {
+						if (mask[bit>>3]>>(uint(bit)&7))&1 != 0 {
+							present |= uint64(1) << uint(bit-bitBase)
+						}
 					}
 				}
 				inv := ^present
@@ -404,8 +432,8 @@ func (d *PassthroughDecoder) DecodeToBlocks(dst []storeio.ColumnBlock, ws *Passt
 				return nil, ErrCorrupt
 			}
 			ws.ints[i] = ints
-			if d.skipRows > 0 || count < len(ints) {
-				ints = ints[d.skipRows : d.skipRows+count]
+			if denseStart > 0 || denseEnd < len(ints) {
+				ints = ints[denseStart:denseEnd]
 			}
 			dst[i] = storeio.ColumnBlock{
 				Kind:  storeio.ColumnBlockInts,
@@ -427,8 +455,8 @@ func (d *PassthroughDecoder) DecodeToBlocks(dst []storeio.ColumnBlock, ws *Passt
 			}
 			ws.entries[i] = entries
 			ws.ints[i] = codes
-			if d.skipRows > 0 || count < len(codes) {
-				codes = codes[d.skipRows : d.skipRows+count]
+			if denseStart > 0 || denseEnd < len(codes) {
+				codes = codes[denseStart:denseEnd]
 			}
 			dst[i] = storeio.ColumnBlock{
 				Kind:    storeio.ColumnBlockDict,
@@ -448,12 +476,18 @@ func (d *PassthroughDecoder) DecodeToBlocks(dst []storeio.ColumnBlock, ws *Passt
 			} else {
 				spans = ws.spans[i][:count]
 			}
+			denseIdx := denseStart
 			for row := range count {
 				start := len(data)
+				if masked && d.colMaskModes[i] == storeio.RawColMasked && (nulls[row>>6]>>(uint(row)&63))&1 != 0 {
+					spans[row] = storeio.ColumnSpan{Start: uint32(start), End: uint32(start)}
+					continue
+				}
 				var ok bool
-				if data, ok = c.AppendRow(data, d.skipRows+row); !ok {
+				if data, ok = c.AppendRow(data, denseIdx); !ok {
 					return nil, ErrCorrupt
 				}
+				denseIdx++
 				spans[row] = storeio.ColumnSpan{Start: uint32(start), End: uint32(len(data))}
 			}
 			ws.data[i] = data

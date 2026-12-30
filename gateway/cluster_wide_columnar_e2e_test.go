@@ -913,14 +913,19 @@ func TestWideColumnarMultiBlockVTT1SealExpireAndCompressedQueries(t *testing.T) 
 	}
 
 	// Zero-decompression Equi-JOIN across all 3 wide blocks!
-	var gotJoin uint64
-	for bi, snap := range partSnaps {
-		cnt, _, err := query.CompressedDictHashJoin(&dimSnap, 0, snap, 3, columnbatch.JoinInner, nil, &sc)
-		if err != nil {
-			t.Fatalf("CompressedDictHashJoin block %d: %v", bi, err)
-		}
-		gotJoin += cnt
+	var jExec query.Exec
+	jCur, handled, err := query.CompressedDictEquiJoinInto(&jExec, query.CompressedJoinSpec{
+		FactSnaps: partSnaps,
+		FactCol:   3,
+		DimSnaps:  []*durable.Snapshot{&dimSnap},
+		DimCol:    0,
+		Outputs:   []query.CompressedJoinOutput{{Header: "cnt", Kind: query.JoinOutputCountStar}},
+	})
+	if err != nil || !handled || !jCur.Next() {
+		t.Fatalf("CompressedDictEquiJoinInto: handled=%v err=%v", handled, err)
 	}
+	gotJoinI64, _ := jExec.Result.Columns[0].Cells[0].Int64()
+	gotJoin := uint64(gotJoinI64)
 	// dim repeats each service 4 times.
 	if gotJoin != uint64(wantJoinInner*4) {
 		t.Fatalf("compressed equi-JOIN count = %d, want %d", gotJoin, wantJoinInner*4)
