@@ -7,7 +7,7 @@ replace github.com/thesyncim/vibedb-cluster => ../..
 require (
 	github.com/ClickHouse/ch-go v0.74.0
 	github.com/apache/arrow/go/v15 v15.0.2
-	github.com/thesyncim/vibedb v0.0.0-20261230001247-fffd130424b2
+	github.com/thesyncim/vibedb v0.0.0-20261230190552-f5e5abdd1be0
 	github.com/thesyncim/vibedb-cluster v0.0.0-00010101000000-000000000000
 )
 
@@ -22,14 +22,14 @@ require (
 	github.com/klauspost/cpuid/v2 v2.2.5 // indirect
 	github.com/pierrec/lz4/v4 v4.1.28 // indirect
 	github.com/segmentio/asm v1.2.1 // indirect
-	github.com/thesyncim/vibecodec v0.9.2 // indirect
+	github.com/thesyncim/vibecodec v0.13.5 // indirect
 	github.com/thesyncim/vibedb-corpus v0.3.1 // indirect
-	github.com/thesyncim/vibedb-ext v0.9.3 // indirect
-	github.com/thesyncim/vibeexpr v0.5.0 // indirect
+	github.com/thesyncim/vibedb-ext v0.12.7 // indirect
+	github.com/thesyncim/vibeexpr v0.5.3 // indirect
 	github.com/thesyncim/vibegraph v0.4.0 // indirect
 	github.com/thesyncim/vibejson v0.12.0 // indirect
-	github.com/thesyncim/vibekit v0.9.2 // indirect
-	github.com/thesyncim/vibemem v0.4.0 // indirect
+	github.com/thesyncim/vibekit v0.10.0 // indirect
+	github.com/thesyncim/vibemem v0.5.0 // indirect
 	github.com/thesyncim/vibetin v0.4.0 // indirect
 	github.com/thesyncim/vibevec v0.2.0 // indirect
 	github.com/zeebo/xxh3 v1.0.2 // indirect

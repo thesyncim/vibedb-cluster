@@ -14,7 +14,7 @@ import (
 	"github.com/thesyncim/vibekit/crc32c"
 )
 
-// VZT1 ("Vibe Zero-Transcode v2") is a zero-copy, zero-unsafe, CRC32C-protected
+// VZT1 ("Vibe Zero-Transcode") is a zero-copy, zero-unsafe, CRC32C-protected
 // columnar tunnel bridging encoded storage chunks (VPK/VCS1/raw typed streams
 // or validated CWPT passthrough frames) directly onto the wire without row
 // materialization, JSON encoding, or intermediate heap copies.
