@@ -103,14 +103,16 @@ type ShardExprJITExecutor struct {
 	irAggs  [exprjit.MaxAggs]exprjit.AggSpec
 	in      exprjit.EvalInput
 
-	hashKeys   []int64
-	hashSums   []int64
-	hashCounts []uint64
-	gKeys      []int64
-	gSums      []int64
-	gCountsU64 []uint64
-	gCountsI64 []int64
-	bitmaskBuf []uint64
+	hashKeys    []int64
+	hashSums    []int64
+	hashCounts  []uint64
+	hashTouched []uint32
+	hashDirty   bool
+	gKeys       []int64
+	gSums       []int64
+	gCountsU64  []uint64
+	gCountsI64  []int64
+	bitmaskBuf  []uint64
 
 	uctCols    [3]codec.UnifiedColumn
 	uctBuf     []byte
@@ -125,14 +127,15 @@ func NewShardExprJITExecutor(codeCacheBytes int) *ShardExprJITExecutor {
 	}
 	const initHashCap = 4096
 	return &ShardExprJITExecutor{
-		cache:      exprjit.NewCodeCache(codeCacheBytes),
-		hashKeys:   make([]int64, initHashCap),
-		hashSums:   make([]int64, initHashCap),
-		hashCounts: make([]uint64, initHashCap),
-		gKeys:      make([]int64, 0, initHashCap),
-		gSums:      make([]int64, 0, initHashCap),
-		gCountsU64: make([]uint64, 0, initHashCap),
-		gCountsI64: make([]int64, 0, initHashCap),
+		cache:       exprjit.NewCodeCache(codeCacheBytes),
+		hashKeys:    make([]int64, initHashCap),
+		hashSums:    make([]int64, initHashCap),
+		hashCounts:  make([]uint64, initHashCap),
+		hashTouched: make([]uint32, initHashCap),
+		gKeys:       make([]int64, 0, initHashCap),
+		gSums:       make([]int64, 0, initHashCap),
+		gCountsU64:  make([]uint64, 0, initHashCap),
+		gCountsI64:  make([]int64, 0, initHashCap),
 	}
 }
 
@@ -213,10 +216,15 @@ func (e *ShardExprJITExecutor) ExecuteIRInto(dst []byte, irFrame []byte, view *S
 	}
 
 	if sink == exprjit.SinkHashGroupSum {
-		clear(e.hashCounts)
+		if e.hashDirty {
+			clear(e.hashCounts)
+			e.hashDirty = false
+		}
 		e.in.HashKeys = e.hashKeys
 		e.in.HashSums = e.hashSums
 		e.in.HashCounts = e.hashCounts
+		e.in.HashTouched = e.hashTouched
+		e.hashDirty = true
 	} else if sink == exprjit.SinkFilterBitmask {
 		words := (view.RowCount + 63) >> 6
 		e.bitmaskBuf = slices.Grow(e.bitmaskBuf[:0], words)[:words]
@@ -261,20 +269,35 @@ func (e *ShardExprJITExecutor) ExecuteIRInto(dst []byte, irFrame []byte, view *S
 		e.gKeys = e.gKeys[:0]
 		e.gSums = e.gSums[:0]
 		e.gCountsI64 = e.gCountsI64[:0]
-		for i, cnt := range e.hashCounts {
-			if cnt == 0 {
-				continue
+		if int(res.HashTouchedLen) <= len(e.hashTouched) {
+			for _, slot := range e.hashTouched[:res.HashTouchedLen] {
+				cnt := e.hashCounts[slot]
+				if cnt == 0 {
+					continue
+				}
+				e.gKeys = append(e.gKeys, e.hashKeys[slot])
+				e.gSums = append(e.gSums, e.hashSums[slot])
+				e.gCountsI64 = append(e.gCountsI64, int64(cnt))
+				e.hashCounts[slot] = 0
 			}
-			e.gKeys = append(e.gKeys, e.hashKeys[i])
-			e.gSums = append(e.gSums, e.hashSums[i])
-			e.gCountsI64 = append(e.gCountsI64, int64(cnt))
+		} else {
+			for i, cnt := range e.hashCounts {
+				if cnt == 0 {
+					continue
+				}
+				e.gKeys = append(e.gKeys, e.hashKeys[i])
+				e.gSums = append(e.gSums, e.hashSums[i])
+				e.gCountsI64 = append(e.gCountsI64, int64(cnt))
+				e.hashCounts[i] = 0
+			}
 		}
+		e.hashDirty = false
 		gc := len(e.gKeys)
 		stats.GroupCount = gc
 		rawLen := 4 + gc*24
-		// Attempt UCT1 compression when non-trivial group count is present.
+		// Attempt UCT1 compression when group count justifies codec racing cost.
 		usedUCT1 := false
-		if gc >= 16 {
+		if gc >= 64 {
 			e.uctCols[0] = codec.UnifiedColumn{Kind: codec.UnifiedInt64, Ints: e.gKeys}
 			e.uctCols[1] = codec.UnifiedColumn{Kind: codec.UnifiedInt64, Ints: e.gSums}
 			e.uctCols[2] = codec.UnifiedColumn{Kind: codec.UnifiedInt64, Ints: e.gCountsI64}

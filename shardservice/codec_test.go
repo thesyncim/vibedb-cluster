@@ -1782,12 +1782,18 @@ func TestDecodeResponseRowBatchWorkspaceColumnReuse(t *testing.T) {
 
 func TestCWPTScratchResetDropsBorrowedState(t *testing.T) {
 	frame := []byte("frame")
-	spelled := [][]byte{frame, frame}
+	entries := [][]byte{frame, frame}
+	cells := []query.Cell{query.QuotedStringCell([]byte(`"a"`)), query.QuotedStringCell([]byte(`"b"`))}
 	texts := [][]byte{frame, frame}
-	s := cwptToColwireScratch{spelled: spelled[:1], buf: make([]byte, 0, maxPooledResultBytes+1)}
+	s := cwptDecodeScratch{
+		dictEntries: entries[:1],
+		dictCells:   cells[:1],
+	}
 	s.csbOut.Cols = []colwire.StreamColData{{Strings: texts[:1]}}
-	if !s.reset() || s.buf != nil || spelled[0] != nil || spelled[1] != nil || texts[0] != nil || texts[1] != nil {
-		t.Fatal("scratch retained borrowed cells or oversized output")
+	zeroKind := (query.Cell{}).Kind()
+	if !s.reset() || entries[0] != nil || entries[1] != nil || texts[0] != nil || texts[1] != nil ||
+		cells[0].Kind() != zeroKind || cells[1].Kind() != zeroKind || cells[0].Payload() != nil || cells[1].Payload() != nil {
+		t.Fatal("scratch retained borrowed entries, cells, or strings")
 	}
 	s.csbOut.Cols[0].Ints = make([]int64, maxPooledResultCells)
 	if s.reset() {

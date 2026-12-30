@@ -73,6 +73,8 @@ type csbaEncodeScratch struct {
 	strColDec   []bool
 	strRows     [][]byte
 	keepLeafRow []int
+	denseIdx    []int
+	presentRows []int
 	nullColMask []byte
 	nullRows    []byte
 	nullColOff  []int
@@ -86,6 +88,7 @@ func (c *csbaEncodeScratch) resetForPool() bool {
 		cap(c.selInts) > maxPooledResultCells || cap(c.intsTmp) > maxPooledResultCells ||
 		cap(c.dictCodes) > maxPooledResultCells || cap(c.dictEntries) > maxPooledResultCells ||
 		cap(c.dictOff) > maxPooledResultCells || cap(c.keepLeafRow) > maxPooledResultCells ||
+		cap(c.denseIdx) > maxPooledResultCells || cap(c.presentRows) > maxPooledResultCells ||
 		cap(c.slab.data) > maxPooledResultBytes || cap(c.slab.off) > maxPooledResultCells ||
 		cap(c.nullRows) > maxPooledResultBytes || cap(c.strRows) > maxPooledResultCells {
 		return false
@@ -303,19 +306,35 @@ func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, m
 		switch stream.Kind() {
 		case storeio.RawStreamFOR, storeio.RawStreamDelta, storeio.RawStreamDeltaPack,
 			storeio.RawStreamPrefixInt, storeio.RawStreamRankAffine:
-			vals, err := stream.DecodeInts(c.intsTmp)
-			if err != nil {
-				return dst, false
-			}
-			c.intsTmp = vals
 			intOff := len(c.selInts)
 			c.selInts = slices.Grow(c.selInts, keepRows)[:intOff+keepRows]
 			sel := c.selInts[intOff : intOff+keepRows]
 			if mode == storeio.RawColAllPresent {
-				for r, lr := range c.keepLeafRow {
-					sel[r] = vals[lr]
+				gathered := false
+				if keepRows*4 <= stream.Rows() {
+					vals, ok, err := stream.DecodeSelectedIntsInto(c.intsTmp, c.keepLeafRow)
+					if err != nil {
+						return dst, false
+					}
+					if ok {
+						c.intsTmp = vals
+						copy(sel, vals)
+						gathered = true
+					}
+				}
+				if !gathered {
+					vals, err := stream.DecodeInts(c.intsTmp)
+					if err != nil {
+						return dst, false
+					}
+					c.intsTmp = vals
+					for r, lr := range c.keepLeafRow {
+						sel[r] = vals[lr]
+					}
 				}
 			} else {
+				c.denseIdx = c.denseIdx[:0]
+				c.presentRows = c.presentRows[:0]
 				mc := denseMaskCursor{mask: colMask}
 				for r, lr := range c.keepLeafRow {
 					idx, ok := mc.next(lr)
@@ -324,7 +343,34 @@ func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, m
 						markNull(r)
 						continue
 					}
-					sel[r] = vals[idx]
+					c.denseIdx = append(c.denseIdx, idx)
+					c.presentRows = append(c.presentRows, r)
+				}
+				if len(c.denseIdx) > 0 {
+					gathered := false
+					if len(c.denseIdx)*4 <= stream.Rows() {
+						vals, ok, err := stream.DecodeSelectedIntsInto(c.intsTmp, c.denseIdx)
+						if err != nil {
+							return dst, false
+						}
+						if ok {
+							c.intsTmp = vals
+							for i, r := range c.presentRows {
+								sel[r] = vals[i]
+							}
+							gathered = true
+						}
+					}
+					if !gathered {
+						vals, err := stream.DecodeInts(c.intsTmp)
+						if err != nil {
+							return dst, false
+						}
+						c.intsTmp = vals
+						for i, r := range c.presentRows {
+							sel[r] = vals[c.denseIdx[i]]
+						}
+					}
 				}
 			}
 			c.intColOff[col] = intOff
@@ -336,7 +382,35 @@ func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, m
 				return dst, false
 			}
 			c.dictEntries = entries
-			codes, err := stream.DecodeDictionaryCodes(c.dictCodes)
+			var codes []int64
+			selectedCodes := false
+			if mode == storeio.RawColAllPresent {
+				if keepRows*4 <= stream.Rows() {
+					codes, err = stream.DecodeSelectedDictionaryCodesInto(c.dictCodes, c.keepLeafRow)
+					selectedCodes = true
+				} else {
+					codes, err = stream.DecodeDictionaryCodes(c.dictCodes)
+				}
+			} else {
+				c.denseIdx = c.denseIdx[:0]
+				c.presentRows = c.presentRows[:0]
+				mc := denseMaskCursor{mask: colMask}
+				for r, lr := range c.keepLeafRow {
+					idx, ok := mc.next(lr)
+					if !ok {
+						markNull(r)
+						continue
+					}
+					c.denseIdx = append(c.denseIdx, idx)
+					c.presentRows = append(c.presentRows, r)
+				}
+				if len(c.denseIdx)*4 <= stream.Rows() {
+					codes, err = stream.DecodeSelectedDictionaryCodesInto(c.dictCodes, c.denseIdx)
+					selectedCodes = true
+				} else {
+					codes, err = stream.DecodeDictionaryCodes(c.dictCodes)
+				}
+			}
 			if err != nil {
 				clear(c.dictEntries)
 				c.dictEntries = c.dictEntries[:0]
@@ -355,16 +429,26 @@ func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, m
 			clear(c.dictUsed)
 			// Mark only dictionary IDs actually referenced by surviving rows so
 			// unreferenced entries are never unescaped or copied into the slab.
-			mcMark := denseMaskCursor{mask: colMask}
-			for _, lr := range c.keepLeafRow {
-				idx := lr
-				if mode != storeio.RawColAllPresent {
-					var ok bool
-					if idx, ok = mcMark.next(lr); !ok {
-						continue
+			if mode == storeio.RawColAllPresent {
+				if selectedCodes {
+					for r := range keepRows {
+						c.dictUsed[int(codes[r])] = 1
+					}
+				} else {
+					for _, lr := range c.keepLeafRow {
+						c.dictUsed[int(codes[lr])] = 1
 					}
 				}
-				c.dictUsed[int(codes[idx])] = 1
+			} else {
+				if selectedCodes {
+					for i := range c.denseIdx {
+						c.dictUsed[int(codes[i])] = 1
+					}
+				} else {
+					for _, di := range c.denseIdx {
+						c.dictUsed[int(codes[di])] = 1
+					}
+				}
 			}
 			for id, raw := range entries {
 				if c.dictUsed[id] == 0 {
@@ -389,24 +473,43 @@ func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, m
 			c.dictEntries = c.dictEntries[:0]
 
 			c.strColStart[col] = len(c.slab.off)
-			mc := denseMaskCursor{mask: colMask}
-			for r, lr := range c.keepLeafRow {
-				idx := lr
-				if mode != storeio.RawColAllPresent {
-					var ok bool
-					if idx, ok = mc.next(lr); !ok {
+			if mode == storeio.RawColAllPresent {
+				for r, lr := range c.keepLeafRow {
+					var id int
+					if selectedCodes {
+						id = int(codes[r])
+					} else {
+						id = int(codes[lr])
+					}
+					ln := c.dictLn[id]
+					if ln == colByteSlabNull {
 						c.slab.appendNull()
 						markNull(r)
-						continue
+					} else {
+						c.slab.appendSpan(c.dictOff[id], ln)
 					}
 				}
-				id := int(codes[idx])
-				ln := c.dictLn[id]
-				if ln == colByteSlabNull {
-					c.slab.appendNull()
-					markNull(r)
-				} else {
-					c.slab.appendSpan(c.dictOff[id], ln)
+			} else {
+				pi := 0
+				for r := range keepRows {
+					if pi >= len(c.presentRows) || c.presentRows[pi] != r {
+						c.slab.appendNull()
+						continue
+					}
+					var id int
+					if selectedCodes {
+						id = int(codes[pi])
+					} else {
+						id = int(codes[c.denseIdx[pi]])
+					}
+					pi++
+					ln := c.dictLn[id]
+					if ln == colByteSlabNull {
+						c.slab.appendNull()
+						markNull(r)
+					} else {
+						c.slab.appendSpan(c.dictOff[id], ln)
+					}
 				}
 			}
 			c.colTypes[col] = byte(colwire.StreamColDict)

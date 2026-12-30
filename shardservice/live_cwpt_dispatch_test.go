@@ -226,7 +226,7 @@ func TestLiveCWPTDispatchZeroAllocs(t *testing.T) {
 		t.Fatal("expected RawIsCWPT=true for non-empty CWPT frame")
 	}
 
-	// Verify filtered WHERE pushdown via TryStreamRawFiltered (0 allocs warm + exact counts + decodeCWPTToColwire fallback).
+	// Verify filtered WHERE pushdown via TryStreamRawFiltered (0 allocs warm + exact counts + direct decodeCWPTIntoRows parity).
 	filtQueries := []struct {
 		name string
 		lq   storeio.LeafQuery
@@ -285,7 +285,7 @@ func TestLiveCWPTDispatchZeroAllocs(t *testing.T) {
 			}); a != 0 {
 				t.Fatalf("filtered %s allocated %.2f times, want 0", fq.name, a)
 			}
-			// Verify non-RawColwire decodeCWPTToColwire path also handles row-masked CWPT identically.
+			// Verify non-RawColwire direct decodeCWPTIntoRows path also handles CSBA and row-masked CWPT identically.
 			if fq.want > 0 {
 				sink.dst, sink.names, sink.limit = dst[:0], names, MaxReplicatedSQLResultBytes
 				sink.started, sink.cwptUsed, sink.cwptRows, sink.cwptOut = false, false, 0, nil
@@ -300,10 +300,51 @@ func TestLiveCWPTDispatchZeroAllocs(t *testing.T) {
 				ws.RawColwire = false
 				resp, err := DecodeReplicatedSQLResponseInto(out, &ws)
 				if err != nil {
-					t.Fatalf("decodeCWPTToColwire(%s): %v", fq.name, err)
+					t.Fatalf("decodeCWPTIntoRows(%s): %v", fq.name, err)
 				}
 				if resp.Rows.Len() != fq.want {
-					t.Fatalf("decodeCWPTToColwire(%s): got %d rows, want %d", fq.name, resp.Rows.Len(), fq.want)
+					t.Fatalf("decodeCWPTIntoRows(%s): got %d rows, want %d", fq.name, resp.Rows.Len(), fq.want)
+				}
+				if fq.name == "tenant_eq" || fq.name == "tenant_limit10" {
+					for r := range resp.Rows.Len() {
+						id, ok := resp.Rows.Cell(r, 0).Int64()
+						if !ok || id != int64(4*r+1) {
+							t.Fatalf("%s row %d id got=(%d,%v) want=%d", fq.name, r, id, ok, 4*r+1)
+						}
+						ten := resp.Rows.Cell(r, 2)
+						if ten.Kind() != query.TypeString || ten.String() != `"acme"` {
+							t.Fatalf("%s row %d tenant got=%s want=%q", fq.name, r, ten.String(), `"acme"`)
+						}
+						st := resp.Rows.Cell(r, 3)
+						if st.Kind() != query.TypeString || st.String() != `"ok"` {
+							t.Fatalf("%s row %d status got=%s want=%q", fq.name, r, st.String(), `"ok"`)
+						}
+						price := resp.Rows.Cell(r, 6)
+						if price.Kind() != query.TypeNumber {
+							t.Fatalf("%s row %d price kind=%v want TypeNumber", fq.name, r, price.Kind())
+						}
+					}
+				}
+				if fq.name == "tenant_in" {
+					for r := range resp.Rows.Len() {
+						wantIdx := 4*(r/2) + (r % 2)
+						id, ok := resp.Rows.Cell(r, 0).Int64()
+						if !ok || id != int64(wantIdx+1) {
+							t.Fatalf("%s row %d id got=(%d,%v) want=%d", fq.name, r, id, ok, wantIdx+1)
+						}
+						wantTen := `"acme"`
+						if r%2 == 1 {
+							wantTen = `"globex"`
+						}
+						ten := resp.Rows.Cell(r, 2)
+						if ten.Kind() != query.TypeString || ten.String() != wantTen {
+							t.Fatalf("%s row %d tenant got=%s want=%s", fq.name, r, ten.String(), wantTen)
+						}
+						price := resp.Rows.Cell(r, 6)
+						if price.Kind() != query.TypeNumber {
+							t.Fatalf("%s row %d price kind=%v want TypeNumber", fq.name, r, price.Kind())
+						}
+					}
 				}
 				// Verify warm zero-alloc workspace decode for CSBA frames within the
 				// workspace retention bound (<= 1024 rows and <= 8192 cells).
@@ -313,10 +354,10 @@ func TestLiveCWPTDispatchZeroAllocs(t *testing.T) {
 						ws.RawColwire = false
 						r, e := DecodeReplicatedSQLResponseInto(out, &ws)
 						if e != nil || r.Rows.Len() != fq.want {
-							t.Fatalf("warm decodeCWPTToColwire(%s): err=%v rows=%d", fq.name, e, r.Rows.Len())
+							t.Fatalf("warm decodeCWPTIntoRows(%s): err=%v rows=%d", fq.name, e, r.Rows.Len())
 						}
 					}); a != 0 {
-						t.Fatalf("warm decodeCWPTToColwire(%s) allocated %.2f times, want 0", fq.name, a)
+						t.Fatalf("warm decodeCWPTIntoRows(%s) allocated %.2f times, want 0", fq.name, a)
 					}
 				}
 			}

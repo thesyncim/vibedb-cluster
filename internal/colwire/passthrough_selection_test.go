@@ -397,3 +397,88 @@ func BenchmarkFrameSelection(b *testing.B) {
 	}
 	_ = dst
 }
+
+func FuzzPassthroughFrameSelection(f *testing.F) {
+	f.Add(uint8(8), uint8(0), uint8(0xc0), uint8(6), uint8(2), int64(10), int64(50), []byte{0x01, 0x02})
+	f.Add(uint8(16), uint8(1), uint8(0x81), uint8(4), uint8(5), int64(-20), int64(200), []byte("CWPT\x01\x00"))
+	f.Add(uint8(65), uint8(0), uint8(0xff), uint8(60), uint8(5), int64(0), int64(64), []byte("CWPT\x01\x20"))
+
+	f.Fuzz(func(t *testing.T, rawN uint8, mode uint8, maskSeed uint8, rawSkip uint8, rawTake uint8, lo, hi int64, rawMut []byte) {
+		// 1. Arbitrary raw bytes must fail closed without panicking.
+		var rawDec PassthroughDecoder
+		rawDec.MaxRows = 4096
+		rawDec.MaxBytes = 1 << 20
+		_, _ = rawDec.Decode(rawMut)
+		rawDec.Release()
+
+		// 2. Structured frame selection parity against oracleSelectFilter.
+		n := 1 + int(rawN%72)
+		vals := make([]int64, n)
+		for i := range n {
+			vals[i] = int64(i*7 + (i*i)%13)
+		}
+		if lo > hi {
+			lo, hi = hi, lo
+		}
+		var mask []byte
+		var kr, skip, take int
+		if mode&1 == 0 {
+			var keep []int
+			for r := range n {
+				if ((int(maskSeed) + r*31) & 3) == 0 {
+					keep = append(keep, r)
+				}
+			}
+			if len(keep) == 0 {
+				keep = append(keep, n-1)
+			}
+			mask, kr = makeRowMask(n, keep)
+		} else {
+			skip = int(rawSkip) % n
+			take = 1 + int(rawTake)%(n-skip)
+		}
+		frame := encodeFrameWithSelection(t, vals, nil, mask, kr, skip, take)
+		var dec PassthroughDecoder
+		if _, err := dec.Decode(frame); err != nil {
+			t.Fatalf("Decode valid frame: %v", err)
+		}
+		if dec.Column(1).IsIntStream() {
+			want := oracleSelectFilter(vals, nil, mask, skip, take, lo, hi)
+			got, err := dec.FilterIntRangeInto(1, nil, lo, hi)
+			if err != nil {
+				t.Fatalf("FilterIntRangeInto(n=%d kind=%d): %v", n, dec.Column(1).Kind(), err)
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("Filter mismatch: n=%d mode=%d skip=%d take=%d got=%v want=%v", n, mode, skip, take, got, want)
+			}
+			cnt, err := dec.CountIntRange(1, lo, hi)
+			if err != nil {
+				t.Fatalf("CountIntRange: %v", err)
+			}
+			if cnt != len(want) {
+				t.Fatalf("Count mismatch: got=%d want=%d", cnt, len(want))
+			}
+		}
+		if mask == nil {
+			var ws PassthroughBlockScratch
+			blocks, err := dec.DecodeToBlocks(nil, &ws)
+			if err != nil {
+				t.Fatalf("DecodeToBlocks: %v", err)
+			}
+			if blocks[1].Kind == storeio.ColumnBlockInts {
+				for r := range take {
+					if blocks[1].Ints[r] != vals[skip+r] {
+						t.Fatalf("DecodeToBlocks row %d got=%d want=%d", r, blocks[1].Ints[r], vals[skip+r])
+					}
+				}
+			}
+		}
+		// Single-bit flip in encoded frame must not panic.
+		if len(frame) > 0 && len(rawMut) > 0 {
+			mut := append([]byte(nil), frame...)
+			mut[int(rawMut[0])%len(mut)] ^= 0x01 | rawMut[0]
+			var mdec PassthroughDecoder
+			_, _ = mdec.Decode(mut)
+		}
+	})
+}
