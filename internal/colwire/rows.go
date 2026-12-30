@@ -115,6 +115,41 @@ func (r *Rows) AppendRange(src *Rows, from, to int) {
 	r.n += to - from
 }
 
+// EnsureAppend grows each column slice to hold r.Len()+add cells and returns
+// the column slice headers (tail [r.Len() : r.Len()+add] is writable). Call
+// CommitAppend(add) after filling the tail, or TruncateRows(origLen) on error.
+func (r *Rows) EnsureAppend(columns, add int) [][]query.Cell {
+	if add == 0 {
+		return nil
+	}
+	if len(r.cols) == 0 {
+		r.cols = make([][]query.Cell, columns)
+	}
+	_ = r.cols[:columns]
+	for c := range columns {
+		col := r.cols[c]
+		if cap(col) < r.n+add {
+			col = slices.Grow(col[:r.n], add)
+		}
+		r.cols[c] = col[:r.n+add]
+	}
+	return r.cols[:columns]
+}
+
+// CommitAppend advances the logical row count by add after EnsureAppend.
+func (r *Rows) CommitAppend(add int) { r.n += add }
+
+// TruncateRows restores r to n rows, clearing any trailing cell references.
+func (r *Rows) TruncateRows(n int) {
+	for c := range r.cols {
+		if n < len(r.cols[c]) {
+			clear(r.cols[c][n:])
+			r.cols[c] = r.cols[c][:n]
+		}
+	}
+	r.n = n
+}
+
 // Slice returns rows [from, to), sharing r's cells.
 func (r *Rows) Slice(from, to int) Rows {
 	out := Rows{n: to - from, cols: make([][]query.Cell, len(r.cols))}
