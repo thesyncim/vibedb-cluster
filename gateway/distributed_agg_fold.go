@@ -310,6 +310,9 @@ func (t *PartialAggTable) addRows(rows *colwire.Rows) error {
 				g = t.findOrInsertSingleInt64(v, 0)
 			} else if cell.IsNull() {
 				g = t.findOrInsertSingleInt64(0, 1)
+			} else if cell.Kind() == query.TypeString && t.allSingleGroupsNull() {
+				t.promoteSingleIntToStr()
+				return t.addSingleStrRows(cols, keyColIdxs, r, n, nAgg)
 			} else {
 				t.promoteSingleKeyToGeneral()
 				for r2 := r; r2 < n; r2++ {
@@ -327,9 +330,41 @@ func (t *PartialAggTable) addRows(rows *colwire.Rows) error {
 		return nil
 	}
 
+	// Fast path: single string / nullable-string GROUP BY key column.
+	if t.singleStrKey {
+		return t.addSingleStrRows(cols, keyColIdxs, 0, n, nAgg)
+	}
+
 	// General composite / string / decimal GROUP BY keys.
 	for r := range n {
 		g := t.findOrInsertGeneral(cols, keyColIdxs, r)
+		if err := t.foldRowAggs(g, cols, r, nAgg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (t *PartialAggTable) addSingleStrRows(cols [][]query.Cell, keyColIdxs []int, start, n, nAgg int) error {
+	kc := cols[t.singleKeyCol]
+	for r := start; r < n; r++ {
+		cell := &kc[r]
+		var g int
+		if cell.Kind() == query.TypeString {
+			txt, _ := cell.TextBytes()
+			g = t.findOrInsertSingleBytes(txt, 0)
+		} else if cell.IsNull() {
+			g = t.findOrInsertSingleBytes(nil, 1)
+		} else {
+			t.promoteSingleStrToGeneral()
+			for r2 := r; r2 < n; r2++ {
+				g2 := t.findOrInsertGeneral(cols, keyColIdxs, r2)
+				if err := t.foldRowAggs(g2, cols, r2, nAgg); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
 		if err := t.foldRowAggs(g, cols, r, nAgg); err != nil {
 			return err
 		}
@@ -523,6 +558,20 @@ func (t *PartialAggTable) finishInto(dst *colwire.Rows, emitPartial bool) error 
 					col[g] = query.NullCell()
 				} else {
 					col[g] = query.Int64Cell(t.keyI64[g])
+				}
+			}
+		} else if t.singleStrKey {
+			t.floatArena = slices.Grow(t.floatArena, len(t.keyArena))
+			for g := range nGroups {
+				if t.keyNull[g] != 0 {
+					col[g] = query.NullCell()
+					continue
+				}
+				sp := t.keySpans[g]
+				var err error
+				t.floatArena, col[g], err = query.AppendTextCell(t.floatArena, byteview.String(t.keyArena[sp.off:sp.off+sp.len]))
+				if err != nil {
+					return err
 				}
 			}
 		} else {
