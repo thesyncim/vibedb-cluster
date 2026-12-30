@@ -35,22 +35,27 @@ var (
 )
 
 // ShardColumnView borrows shard-local columnar buffers for in-place execution.
+// Callers may populate CompressedCols (and ALPScale for ALP float columns) to
+// bind validated packed FOR/ALP inputs directly without unpacking.
 type ShardColumnView struct {
-	RowCount int
-	Cols     [exprjit.MaxCols][]int64
-	F64Cols  [exprjit.MaxCols][]float64
-	ColNulls [exprjit.MaxCols][]uint64
-	Bitset   []uint64
+	RowCount       int
+	Cols           [exprjit.MaxCols][]int64
+	F64Cols        [exprjit.MaxCols][]float64
+	CompressedCols [exprjit.MaxCols][]byte
+	ALPScale       [exprjit.MaxCols]float64
+	ColNulls       [exprjit.MaxCols][]uint64
+	Bitset         []uint64
 }
 
 // PartialAggStats reports execution metadata for one shard pushdown call.
 type PartialAggStats struct {
-	Sink       exprjit.SinkKind
-	UsedNative bool
-	UsedUCT1   bool
-	IRBytes    int
-	OutBytes   int
-	GroupCount int
+	Sink            exprjit.SinkKind
+	UsedNative      bool
+	UsedPackedInput bool
+	UsedUCT1        bool
+	IRBytes         int
+	OutBytes        int
+	GroupCount      int
 }
 
 // GroupAgg accumulates COUNT and SUM for a single hash-group key.
@@ -95,6 +100,7 @@ type ShardExprJITExecutor struct {
 	hasCP  bool
 
 	irNodes [exprjit.MaxOps]exprjit.Node
+	irAggs  [exprjit.MaxAggs]exprjit.AggSpec
 	in      exprjit.EvalInput
 
 	hashKeys   []int64
@@ -164,7 +170,7 @@ func (e *ShardExprJITExecutor) ExecuteIRInto(dst []byte, irFrame []byte, view *S
 	if e == nil || view == nil || view.RowCount < 0 {
 		return dst[:0], PartialAggStats{}, ErrPartialAggCorrupt
 	}
-	vp, err := exprjit.DecodeIRFrameInto(irFrame, e.irNodes[:])
+	vp, err := exprjit.DecodeIRFrameAllInto(irFrame, e.irNodes[:], e.irAggs[:])
 	if err != nil {
 		return dst[:0], PartialAggStats{}, err
 	}
@@ -193,9 +199,18 @@ func (e *ShardExprJITExecutor) ExecuteIRInto(dst []byte, irFrame []byte, view *S
 	e.in.RowBase = 0
 	e.in.Cols = view.Cols
 	e.in.F64Cols = view.F64Cols
+	e.in.CompressedCols = view.CompressedCols
+	e.in.ALPScale = view.ALPScale
 	e.in.ColNulls = view.ColNulls
 	e.in.Bitset = view.Bitset
 	e.in.BitsetBits = uint64(len(view.Bitset)) * 64
+	usedPacked := false
+	for i := range view.CompressedCols {
+		if len(view.CompressedCols[i]) > 0 {
+			usedPacked = true
+			break
+		}
+	}
 
 	if sink == exprjit.SinkHashGroupSum {
 		clear(e.hashCounts)
@@ -218,9 +233,10 @@ func (e *ShardExprJITExecutor) ExecuteIRInto(dst []byte, irFrame []byte, view *S
 	}
 
 	stats := PartialAggStats{
-		Sink:       sink,
-		UsedNative: e.lastCP.IsNative(),
-		IRBytes:    len(irFrame),
+		Sink:            sink,
+		UsedNative:      e.lastCP.IsNative(),
+		UsedPackedInput: usedPacked,
+		IRBytes:         len(irFrame),
 	}
 
 	dst = growPJA(dst[:0], pjaHeaderLen)[:pjaHeaderLen]
