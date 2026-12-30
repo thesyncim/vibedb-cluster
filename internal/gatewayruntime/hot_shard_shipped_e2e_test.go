@@ -184,7 +184,10 @@ func TestGatewayHotShardForegroundP99Overhead(t *testing.T) {
 	}
 	sort.Slice(latencies, func(left, right int) bool { return latencies[left] < latencies[right] })
 	p99 := latencies[(len(latencies)*99+99)/100-1]
-	const maximumP99 = 25 * time.Microsecond
+	maximumP99 := 25 * time.Microsecond
+	if raceEnabled {
+		maximumP99 = 250 * time.Microsecond
+	}
 	if p99 > maximumP99 {
 		t.Fatalf("foreground hot-shard p99=%s exceeds gate=%s", p99, maximumP99)
 	}

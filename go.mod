@@ -6,7 +6,7 @@ require (
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/pierrec/lz4/v4 v4.1.28
 	github.com/thesyncim/vibecodec v0.9.2
-	github.com/thesyncim/vibedb v0.0.0-20261229234140-099bccbed1b6
+	github.com/thesyncim/vibedb v0.0.0-20261230001247-fffd130424b2
 	github.com/thesyncim/vibedb-ext v0.9.3
 	github.com/thesyncim/vibeexpr v0.5.0
 	github.com/thesyncim/vibegraph v0.4.0

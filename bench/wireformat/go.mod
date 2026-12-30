@@ -7,7 +7,7 @@ replace github.com/thesyncim/vibedb-cluster => ../..
 require (
 	github.com/ClickHouse/ch-go v0.74.0
 	github.com/apache/arrow/go/v15 v15.0.2
-	github.com/thesyncim/vibedb v0.0.0-20261229234140-099bccbed1b6
+	github.com/thesyncim/vibedb v0.0.0-20261230001247-fffd130424b2
 	github.com/thesyncim/vibedb-cluster v0.0.0-00010101000000-000000000000
 )
 
