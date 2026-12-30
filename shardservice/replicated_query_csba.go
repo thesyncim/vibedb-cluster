@@ -67,6 +67,7 @@ type csbaEncodeScratch struct {
 	dictCodes   []int64
 	dictOff     []uint32
 	dictLn      []uint32
+	dictUsed    []uint8
 	slab        colByteSlab
 	strColStart []int
 	strColDec   []bool
@@ -228,6 +229,13 @@ func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, m
 		return dst, false
 	}
 	cwptBytes := rawCWPTLeafSize(frame, len(mask))
+	// Conservative lower bound: CSBA header (20) + colTypes (ncols) + inner
+	// CSB2 header/trailer (20) + CSB2 directory (5*ncols). If even zero-byte
+	// payloads cannot beat CWPT, bail before opening or decoding any stream.
+	minCSBAOverhead := csbaHdrLen + ncols + 20 + ncols*5
+	if minCSBAOverhead >= cwptBytes {
+		return dst, false
+	}
 	c := &s.csba
 	c.prepareCols(ncols, keepRows)
 
@@ -338,11 +346,30 @@ func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, m
 			if cap(c.dictOff) < len(entries) {
 				c.dictOff = make([]uint32, len(entries))
 				c.dictLn = make([]uint32, len(entries))
+				c.dictUsed = make([]uint8, len(entries))
 			} else {
 				c.dictOff = c.dictOff[:len(entries)]
 				c.dictLn = c.dictLn[:len(entries)]
+				c.dictUsed = c.dictUsed[:len(entries)]
+			}
+			clear(c.dictUsed)
+			// Mark only dictionary IDs actually referenced by surviving rows so
+			// unreferenced entries are never unescaped or copied into the slab.
+			mcMark := denseMaskCursor{mask: colMask}
+			for _, lr := range c.keepLeafRow {
+				idx := lr
+				if mode != storeio.RawColAllPresent {
+					var ok bool
+					if idx, ok = mcMark.next(lr); !ok {
+						continue
+					}
+				}
+				c.dictUsed[int(codes[idx])] = 1
 			}
 			for id, raw := range entries {
+				if c.dictUsed[id] == 0 {
+					continue
+				}
 				if string(raw) == "null" {
 					c.dictOff[id] = 0
 					c.dictLn[id] = colByteSlabNull
@@ -443,6 +470,15 @@ func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, m
 			strTotal += keepRows
 
 		default:
+			return dst, false
+		}
+		// Strictly conservative running lower bound: bail before decoding
+		// remaining columns when fixed overhead + null bitmaps already >= CWPT.
+		nullOverhead := len(c.nullRows)
+		if c.anyNull {
+			nullOverhead += len(c.nullColMask)
+		}
+		if minCSBAOverhead+nullOverhead >= cwptBytes {
 			return dst, false
 		}
 	}
