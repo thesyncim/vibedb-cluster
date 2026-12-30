@@ -95,7 +95,7 @@ func TestVZT1RoundTripAndPushdownBitmasks(t *testing.T) {
 	if len(rest) != 0 || view.Consumed != len(frame) {
 		t.Fatalf("consumed=%d len=%d rest=%d", view.Consumed, len(frame), len(rest))
 	}
-	if view.Version != 1 || view.ColCount != 4 || view.RowCount != rows || view.KeepRows != uint32(len(wantSelected)) || view.ChunkSeq != 3 {
+	if view.Version != 2 || view.ColCount != 4 || view.RowCount != rows || view.KeepRows != uint32(len(wantSelected)) || view.ChunkSeq != 3 {
 		t.Fatalf("unexpected header view: %+v", view)
 	}
 	if !view.IsFinalChunk() || view.ShouldSkipChunk() || view.IsCWPTPayload() {
