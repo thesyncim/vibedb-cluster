@@ -7,7 +7,7 @@ replace github.com/thesyncim/vibedb-cluster => ../..
 require (
 	github.com/ClickHouse/ch-go v0.74.0
 	github.com/apache/arrow/go/v15 v15.0.2
-	github.com/thesyncim/vibedb v0.0.0-20261230193455-45e5c340dbc6
+	github.com/thesyncim/vibedb v0.0.0-20261230204708-30a0d33e205f
 	github.com/thesyncim/vibedb-cluster v0.0.0-00010101000000-000000000000
 )
 
@@ -22,10 +22,10 @@ require (
 	github.com/klauspost/cpuid/v2 v2.2.5 // indirect
 	github.com/pierrec/lz4/v4 v4.1.28 // indirect
 	github.com/segmentio/asm v1.2.1 // indirect
-	github.com/thesyncim/vibecodec v0.13.6 // indirect
+	github.com/thesyncim/vibecodec v0.13.7 // indirect
 	github.com/thesyncim/vibedb-corpus v0.3.1 // indirect
 	github.com/thesyncim/vibedb-ext v0.12.7 // indirect
-	github.com/thesyncim/vibeexpr v0.5.3 // indirect
+	github.com/thesyncim/vibeexpr v0.6.0 // indirect
 	github.com/thesyncim/vibegraph v0.4.0 // indirect
 	github.com/thesyncim/vibejson v0.12.0 // indirect
 	github.com/thesyncim/vibekit v0.10.0 // indirect

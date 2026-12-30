@@ -175,8 +175,9 @@ type PartialAggTable struct {
 	// Flat noscan hash table (power-of-two capacity).
 	buckets []aggGroupSlot
 
-	// Single int64/nullable-int64 group key fast path (100% noscan).
+	// Single int64/nullable-int64 or single string/nullable-string group key fast path (100% noscan).
 	singleKey    bool
+	singleStrKey bool
 	singleKeyCol int
 	keyI64       []int64
 	keyNull      []uint8
@@ -210,11 +211,12 @@ type PartialAggTable struct {
 	inCols [][]query.Cell
 
 	// Reusable VZT1 zero-transcode streaming scratch (0 B/op, 0 allocs/op warm, 0 unsafe).
-	vzt1Buf    []byte
-	vzt1Cols   []VZT1ColumnInput
-	vzt1View   VZT1FrameView
-	vzt1Writer VZT1StreamWriter
-	vzt1Reader VZT1StreamReader
+	vzt1Buf     []byte
+	vzt1Cols    []VZT1ColumnInput
+	vzt1StrOffs []uint32
+	vzt1View    VZT1FrameView
+	vzt1Writer  VZT1StreamWriter
+	vzt1Reader  VZT1StreamReader
 }
 
 // PartialAggScratch is a reusable Stage-1 shard-local partial aggregator.
@@ -256,6 +258,7 @@ func (t *PartialAggTable) Reset(spec PartialAggSpec, isPartial bool) error {
 	t.ownArena.reset()
 
 	t.singleKey = len(spec.GroupKeyCols) == 1
+	t.singleStrKey = false
 	if t.singleKey {
 		if isPartial {
 			t.singleKeyCol = 0
@@ -299,6 +302,13 @@ func (t *PartialAggTable) Reserve(expectedGroups int) {
 	if t.singleKey {
 		if cap(t.keyI64) < expectedGroups {
 			t.keyI64 = make([]int64, 0, expectedGroups)
+		}
+		if cap(t.keyNull) < expectedGroups {
+			t.keyNull = make([]uint8, 0, expectedGroups)
+		}
+	} else if t.singleStrKey {
+		if cap(t.keySpans) < expectedGroups {
+			t.keySpans = make([]aggKeySpan, 0, expectedGroups)
 		}
 		if cap(t.keyNull) < expectedGroups {
 			t.keyNull = make([]uint8, 0, expectedGroups)
@@ -352,9 +362,11 @@ func splitmix64(x uint64) uint64 {
 	return x ^ (x >> 31)
 }
 
+const aggNullKeyHash uint64 = 0x517cc1b727220a95
+
 func hashInt64Key(v int64, isNull uint8) uint64 {
 	if isNull != 0 {
-		return 0x517cc1b727220a95
+		return aggNullKeyHash
 	}
 	return splitmix64(uint64(v))
 }
@@ -504,6 +516,118 @@ func (t *PartialAggTable) promoteSingleKeyToGeneral() {
 		t.buckets[pos] = aggGroupSlot{hash: h, group: int32(g), fp: fp, used: 1}
 	}
 	t.singleKey = false
+}
+
+func (t *PartialAggTable) findOrInsertSingleBytes(b []byte, isNull uint8) int {
+	if len(t.buckets) == 0 || t.numGroups >= t.maxLoad {
+		next := len(t.buckets) * 2
+		if next < 64 {
+			next = 64
+		}
+		t.growBuckets(next)
+	}
+	h := aggNullKeyHash
+	if isNull == 0 {
+		h = hashBytesFNV1a(b)
+	}
+	fp := uint8(h>>56) | 1
+	mask := uint64(len(t.buckets) - 1)
+	pos := h & mask
+	for {
+		s := t.buckets[pos]
+		if s.used == 0 {
+			g := t.allocGroup()
+			t.keyNull = append(t.keyNull, isNull)
+			if isNull != 0 {
+				t.keySpans = append(t.keySpans, aggKeySpan{})
+			} else {
+				off := uint32(len(t.keyArena))
+				t.keyArena = append(t.keyArena, b...)
+				t.keySpans = append(t.keySpans, aggKeySpan{off: off, len: uint32(len(b))})
+			}
+			t.buckets[pos] = aggGroupSlot{hash: h, group: int32(g), fp: fp, used: 1}
+			return g
+		}
+		if s.fp == fp && s.hash == h {
+			g := int(s.group)
+			if t.keyNull[g] == isNull {
+				if isNull != 0 {
+					return g
+				}
+				sp := t.keySpans[g]
+				if bytes.Equal(t.keyArena[sp.off:sp.off+sp.len], b) {
+					return g
+				}
+			}
+		}
+		pos = (pos + 1) & mask
+	}
+}
+
+func (t *PartialAggTable) allSingleGroupsNull() bool {
+	return t.numGroups == 0 || (t.numGroups == 1 && t.keyNull[0] != 0)
+}
+
+func (t *PartialAggTable) promoteSingleIntToStr() {
+	t.keyArena = t.keyArena[:0]
+	t.keySpans = slices.Grow(t.keySpans[:0], t.numGroups)[:t.numGroups]
+	clear(t.keySpans)
+	t.singleKey = false
+	t.singleStrKey = true
+}
+
+func (t *PartialAggTable) promoteSingleStrToInt() {
+	t.keyI64 = slices.Grow(t.keyI64[:0], t.numGroups)[:t.numGroups]
+	clear(t.keyI64)
+	t.singleStrKey = false
+	t.singleKey = true
+}
+
+func (t *PartialAggTable) promoteSingleStrToGeneral() {
+	t.ensureKeyCells()
+	nGroups := t.numGroups
+	// Copy raw arena bytes into keyScratch so keyArena can be rebuilt canonically without aliasing.
+	t.keyScratch = append(t.keyScratch[:0], t.keyArena...)
+	rawArena := t.keyScratch
+	oldSpans := slices.Clone(t.keySpans[:nGroups])
+
+	t.keyArena = t.keyArena[:0]
+	t.keySpans = slices.Grow(t.keySpans[:0], nGroups)[:nGroups]
+	kc := slices.Grow(t.keyCells[0][:0], nGroups)[:nGroups]
+	var encBuf []byte
+	for g := range nGroups {
+		var cell query.Cell
+		if t.keyNull[g] != 0 {
+			cell = query.NullCell()
+		} else {
+			sp := oldSpans[g]
+			var err error
+			t.floatArena, cell, err = query.AppendTextCell(t.floatArena, string(rawArena[sp.off:sp.off+sp.len]))
+			if err != nil {
+				cell = query.NullCell()
+			}
+			cell = t.ownArena.own(cell)
+		}
+		kc[g] = cell
+		encBuf = encodeCanonicalKeyCell(encBuf[:0], &cell)
+		off := uint32(len(t.keyArena))
+		t.keyArena = append(t.keyArena, encBuf...)
+		t.keySpans[g] = aggKeySpan{off: off, len: uint32(len(encBuf))}
+	}
+	t.keyCells[0] = kc
+	clear(t.buckets)
+	mask := uint64(len(t.buckets) - 1)
+	for g := range nGroups {
+		sp := t.keySpans[g]
+		h := hashBytesFNV1a(t.keyArena[sp.off : sp.off+sp.len])
+		fp := uint8(h>>56) | 1
+		pos := h & mask
+		for t.buckets[pos].used != 0 {
+			pos = (pos + 1) & mask
+		}
+		t.buckets[pos] = aggGroupSlot{hash: h, group: int32(g), fp: fp, used: 1}
+	}
+	t.singleStrKey = false
 }
 
 func (t *PartialAggTable) findOrInsertGeneral(cols [][]query.Cell, keyColIdxs []int, row int) int {

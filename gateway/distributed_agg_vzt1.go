@@ -36,7 +36,7 @@ func (t *PartialAggTable) EncodePartialAggVZT1Into(
 		return exchange.Batch{}, false, fmt.Errorf("%w: EncodePartialAggVZT1Into called on combiner", ErrMergeAggregate)
 	}
 	nKeys := len(t.spec.GroupKeyCols)
-	if t.hasBig || t.hasCell || (nKeys > 0 && !t.singleKey) {
+	if t.hasBig || t.hasCell || (nKeys > 0 && !t.singleKey && !t.singleStrKey) {
 		return exchange.Batch{}, false, nil
 	}
 	nGroups := t.numGroups
@@ -53,49 +53,87 @@ func (t *PartialAggTable) EncodePartialAggVZT1Into(
 
 	// Compute worst-case staging buffer size (contiguous packed data + optional null masks).
 	needStage := width * (colDataBytes + nullBytes)
+	if nKeys == 1 && t.singleStrKey {
+		needStage = nGroups*4 + len(t.keyArena) + nullBytes + (width-1)*(colDataBytes+nullBytes)
+	}
 	t.vzt1Buf = slices.Grow(t.vzt1Buf[:0], needStage)[:needStage]
 	t.vzt1Cols = slices.Grow(t.vzt1Cols[:0], width)[:width]
 	stagePos := 0
-	allocData := func() []byte {
-		s := t.vzt1Buf[stagePos : stagePos+colDataBytes]
-		stagePos += colDataBytes
+	allocBytes := func(n int) []byte {
+		s := t.vzt1Buf[stagePos : stagePos+n]
+		stagePos += n
 		return s
 	}
+	allocData := func() []byte { return allocBytes(colDataBytes) }
 	allocNull := func() []byte {
-		s := t.vzt1Buf[stagePos : stagePos+nullBytes]
+		s := allocBytes(nullBytes)
 		clear(s)
-		stagePos += nullBytes
 		return s
 	}
 
 	colIdx := 0
 	if nKeys == 1 {
-		raw := allocData()
-		var keyMask []byte
-		hasNull := false
-		for g := range nGroups {
-			if t.keyNull[g] != 0 {
-				if !hasNull {
-					keyMask = allocNull()
-					hasNull = true
+		if t.singleStrKey {
+			keyRaw := allocBytes(nGroups*4 + len(t.keyArena))
+			var keyMask []byte
+			hasNull := false
+			pos := 0
+			for g := range nGroups {
+				if t.keyNull[g] != 0 {
+					if !hasNull {
+						keyMask = allocNull()
+						hasNull = true
+					}
+					keyMask[g>>3] |= 1 << uint(g&7)
+					binary.LittleEndian.PutUint32(keyRaw[pos:pos+4], 0)
+					pos += 4
+					continue
 				}
-				keyMask[g>>3] |= 1 << uint(g&7)
-				binary.LittleEndian.PutUint64(raw[g*8:], 0)
-			} else {
-				binary.LittleEndian.PutUint64(raw[g*8:], uint64(t.keyI64[g]))
+				sp := t.keySpans[g]
+				binary.LittleEndian.PutUint32(keyRaw[pos:pos+4], sp.len)
+				pos += 4
+				copy(keyRaw[pos:pos+int(sp.len)], t.keyArena[sp.off:sp.off+sp.len])
+				pos += int(sp.len)
 			}
+			var cf uint8
+			if hasNull {
+				cf = VZT1ColFlagHasNullMask
+			}
+			t.vzt1Cols[colIdx] = VZT1ColumnInput{
+				Encoding: VZT1EncRawBytes,
+				Flags:    cf,
+				NullMask: keyMask,
+				Data:     keyRaw[:pos],
+			}
+			colIdx++
+		} else {
+			raw := allocData()
+			var keyMask []byte
+			hasNull := false
+			for g := range nGroups {
+				if t.keyNull[g] != 0 {
+					if !hasNull {
+						keyMask = allocNull()
+						hasNull = true
+					}
+					keyMask[g>>3] |= 1 << uint(g&7)
+					binary.LittleEndian.PutUint64(raw[g*8:], 0)
+				} else {
+					binary.LittleEndian.PutUint64(raw[g*8:], uint64(t.keyI64[g]))
+				}
+			}
+			var cf uint8
+			if hasNull {
+				cf = VZT1ColFlagHasNullMask
+			}
+			t.vzt1Cols[colIdx] = VZT1ColumnInput{
+				Encoding: VZT1EncRawI64,
+				Flags:    cf,
+				NullMask: keyMask,
+				Data:     raw,
+			}
+			colIdx++
 		}
-		var cf uint8
-		if hasNull {
-			cf = VZT1ColFlagHasNullMask
-		}
-		t.vzt1Cols[colIdx] = VZT1ColumnInput{
-			Encoding: VZT1EncRawI64,
-			Flags:    cf,
-			NullMask: keyMask,
-			Data:     raw,
-		}
-		colIdx++
 	}
 
 	for a := range nAgg {
@@ -324,14 +362,19 @@ func (t *PartialAggTable) AddPartialVZT1View(view *VZT1FrameView) error {
 		return fmt.Errorf("%w: VZT1 partial width got=%d want=%d", ErrMergeSchema, view.ColCount, t.partialWidth)
 	}
 	nKeys := len(t.spec.GroupKeyCols)
-	if nKeys > 1 || (nKeys == 1 && !t.singleKey) {
-		return fmt.Errorf("%w: VZT1 partial requires ungrouped or single int64 key", ErrMergeSchema)
+	if nKeys > 1 || (nKeys == 1 && !t.singleKey && !t.singleStrKey) {
+		return fmt.Errorf("%w: VZT1 partial requires ungrouped or single int64/string key", ErrMergeSchema)
 	}
 	nRows := int(view.RowCount)
 	needBytes := uint64(nRows) * 8
 
-	// Validate every column descriptor and byte length fail-closed up front.
-	for c := 0; c < int(view.ColCount); c++ {
+	// Validate key column (when present) and every aggregate column fail-closed up front.
+	if nKeys == 1 {
+		if err := t.prepareVZT1KeyCol(&view.Cols[0], nRows, needBytes); err != nil {
+			return err
+		}
+	}
+	for c := nKeys; c < int(view.ColCount); c++ {
 		cv := &view.Cols[c]
 		if cv.Encoding != VZT1EncRawI64 && cv.Encoding != VZT1EncRawF64 {
 			return fmt.Errorf("%w: unexpected VZT1 partial column %d encoding %#x", ErrMergeSchema, c, cv.Encoding)
@@ -339,9 +382,6 @@ func (t *PartialAggTable) AddPartialVZT1View(view *VZT1FrameView) error {
 		if uint64(len(cv.Data)) != needBytes {
 			return fmt.Errorf("%w: VZT1 partial column %d data len=%d want=%d", ErrMergeSchema, c, len(cv.Data), needBytes)
 		}
-	}
-	if nKeys == 1 && view.Cols[0].Encoding != VZT1EncRawI64 {
-		return fmt.Errorf("%w: VZT1 partial key column must be raw int64", ErrMergeSchema)
 	}
 
 	nAgg := len(t.spec.Aggs)
@@ -356,6 +396,15 @@ func (t *PartialAggTable) AddPartialVZT1View(view *VZT1FrameView) error {
 				t.allocGroup()
 			}
 			g = 0
+		} else if t.singleStrKey {
+			kc := &view.Cols[0]
+			if kc.Flags&(VZT1ColFlagAllNull|VZT1ColFlagEmpty) != 0 || kc.IsNull(r) {
+				g = t.findOrInsertSingleBytes(nil, 1)
+			} else {
+				off := t.vzt1StrOffs[r]
+				ln := binary.LittleEndian.Uint32(kc.Data[off : off+4])
+				g = t.findOrInsertSingleBytes(kc.Data[off+4:off+4+ln], 0)
+			}
 		} else {
 			kc := &view.Cols[0]
 			if kc.IsNull(r) {
@@ -476,4 +525,57 @@ func (t *PartialAggTable) AddPartialVZT1View(view *VZT1FrameView) error {
 	}
 	view.ForEachSelected(foldRow)
 	return foldErr
+}
+
+func (t *PartialAggTable) prepareVZT1KeyCol(kc *VZT1ColumnView, nRows int, needBytes uint64) error {
+	switch kc.Encoding {
+	case VZT1EncRawI64:
+		if uint64(len(kc.Data)) != needBytes {
+			return fmt.Errorf("%w: VZT1 partial key column data len=%d want=%d", ErrMergeSchema, len(kc.Data), needBytes)
+		}
+		if t.singleStrKey {
+			if !t.allSingleGroupsNull() {
+				return fmt.Errorf("%w: VZT1 partial key type mismatch (string vs int64)", ErrMergeSchema)
+			}
+			t.promoteSingleStrToInt()
+		}
+		return nil
+
+	case VZT1EncRawBytes:
+		if t.singleKey {
+			if !t.allSingleGroupsNull() {
+				return fmt.Errorf("%w: VZT1 partial key type mismatch (int64 vs string)", ErrMergeSchema)
+			}
+			t.promoteSingleIntToStr()
+		}
+		if kc.Flags&(VZT1ColFlagAllNull|VZT1ColFlagEmpty) != 0 {
+			if len(kc.Data) != 0 {
+				return fmt.Errorf("%w: VZT1 partial empty/all-null string key has %d payload bytes", ErrMergeSchema, len(kc.Data))
+			}
+			return nil
+		}
+		data := kc.Data
+		dataLen := uint64(len(data))
+		offs := slices.Grow(t.vzt1StrOffs[:0], nRows)[:nRows]
+		var pos uint64
+		for r := range nRows {
+			if pos+4 > dataLen {
+				return fmt.Errorf("%w: truncated VZT1 partial string key len at row %d", ErrMergeSchema, r)
+			}
+			ln := uint64(binary.LittleEndian.Uint32(data[pos : pos+4]))
+			if pos+4+ln > dataLen {
+				return fmt.Errorf("%w: truncated VZT1 partial string key payload at row %d", ErrMergeSchema, r)
+			}
+			offs[r] = uint32(pos)
+			pos += 4 + ln
+		}
+		if pos != dataLen {
+			return fmt.Errorf("%w: trailing bytes in VZT1 partial string key column (%d != %d)", ErrMergeSchema, pos, dataLen)
+		}
+		t.vzt1StrOffs = offs
+		return nil
+
+	default:
+		return fmt.Errorf("%w: unexpected VZT1 partial key column encoding %#x", ErrMergeSchema, kc.Encoding)
+	}
 }

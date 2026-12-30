@@ -605,13 +605,19 @@ func TestDistributedPartialAggVZT1ParityAndPushdown(t *testing.T) {
 		t.Fatal("expected error for corrupt VZT1 partial batch CRC32C")
 	}
 
-	// Composite string key falls back cleanly with usedVZT1=false.
+	// Single string key uses the zero-transcode VZT1EncRawBytes fast path;
+	// composite 2-column key falls back cleanly with usedVZT1=false.
 	var comp colwire.Rows
 	comp.SetColumn(0, []query.Cell{query.QuotedStringCell([]byte(`"us"`))})
 	comp.SetColumn(1, []query.Cell{query.Int64Cell(42)})
-	compSpec := PartialAggSpec{GroupKeyCols: []int{0}, Aggs: []PartialAggField{{Op: PartialAggSum, InputCol: 1}}}
+	singleStrSpec := PartialAggSpec{GroupKeyCols: []int{0}, Aggs: []PartialAggField{{Op: PartialAggSum, InputCol: 1}}}
+	if _, used, err := ShardPartialAggregateVZT1Into(nil, &comp, singleStrSpec, 0, &sc, nil); err != nil || !used {
+		t.Fatalf("expected VZT1 fast path for single string key: used=%v err=%v", used, err)
+	}
+	comp.SetColumn(2, []query.Cell{query.Int64Cell(99)})
+	compSpec := PartialAggSpec{GroupKeyCols: []int{0, 1}, Aggs: []PartialAggField{{Op: PartialAggSum, InputCol: 2}}}
 	if _, used, err := ShardPartialAggregateVZT1Into(nil, &comp, compSpec, 0, &sc, nil); err != nil || used {
-		t.Fatalf("expected clean fallback for string key: used=%v err=%v", used, err)
+		t.Fatalf("expected clean fallback for composite key: used=%v err=%v", used, err)
 	}
 }
 
