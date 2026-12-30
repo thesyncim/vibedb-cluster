@@ -305,7 +305,7 @@ func consumeReducedPartition(
 	var block colwire.Rows
 	var vztReader VZT1StreamReader
 	var vztView VZT1FrameView
-	var vztCols [][]query.Cell
+	var vztVarOffs [][]uint32
 	var vztArena []byte
 	var hasAck bool
 	var ackProducer uint16
@@ -337,14 +337,16 @@ func consumeReducedPartition(
 				if vztView.ShouldSkipChunk() || vztView.RowCount == 0 {
 					continue
 				}
-				payloadBytes, err := vztView.decodeRows(columns, &block, &vztCols, &vztArena)
+				origLen := rows.Len()
+				payloadBytes, err := vztView.decodeRowsDirect(columns, rows, &vztVarOffs, &vztArena)
 				if err != nil {
+					rows.TruncateRows(origLen)
 					return errors.Join(ErrMergeSchema, err)
 				}
 				if err := totals.add(profile, uint64(vztView.KeepRows), payloadBytes); err != nil {
+					rows.TruncateRows(origLen)
 					return err
 				}
-				rows.AppendRange(&block, 0, block.Len())
 				keptTotal += uint64(vztView.KeepRows)
 			}
 			if len(vztReader.Remaining()) != 0 {
@@ -369,13 +371,14 @@ func consumeReducedPartition(
 	}
 }
 
-// decodeRows decodes selected rows of a validated VZT1FrameView into
-// dst using reusable column/byte buffers. String/float payloads are copied into
-// owned arena storage so dst remains valid after the wire buffer is recycled.
-func (view *VZT1FrameView) decodeRows(
+// decodeRowsDirect appends selected rows of a validated finalized VZT1FrameView
+// directly into dst's column slices using reusable varOffs and arena buffers
+// (zero intermediate block copy, zero per-frame offset-slice allocations).
+// Callers must roll back with dst.TruncateRows(origLen) on error.
+func (view *VZT1FrameView) decodeRowsDirect(
 	wantCols int,
 	dst *colwire.Rows,
-	colBufs *[][]query.Cell,
+	varOffsPtr *[][]uint32,
 	arena *[]byte,
 ) (uint64, error) {
 	if int(view.ColCount) != wantCols {
@@ -383,24 +386,31 @@ func (view *VZT1FrameView) decodeRows(
 	}
 	keep := int(view.KeepRows)
 	nRows := int(view.RowCount)
-	if len(*colBufs) < wantCols {
-		next := make([][]query.Cell, wantCols)
-		copy(next, *colBufs)
-		*colBufs = next
+	if keep == 0 {
+		return 0, nil
 	}
-	bufs := (*colBufs)[:wantCols]
-	dst.Reset(0)
+	origLen := dst.Len()
+	cols := dst.EnsureAppend(wantCols, keep)
 	var payloadBytes uint64
 
-	// Precompute raw byte offsets for variable-length columns only when needed.
+	// Reuse variable-length offset buffers across frames (zero per-frame allocs warm).
 	var varOffs [][]uint32
 	for c := range wantCols {
 		cv := &view.Cols[c]
 		if cv.Encoding == VZT1EncRawBytes && cv.Flags&VZT1ColFlagAllNull == 0 && cv.Flags&VZT1ColFlagEmpty == 0 {
 			if varOffs == nil {
-				varOffs = make([][]uint32, wantCols)
+				if cap(*varOffsPtr) < wantCols {
+					*varOffsPtr = make([][]uint32, wantCols)
+				}
+				varOffs = (*varOffsPtr)[:wantCols]
 			}
-			offs := make([]uint32, nRows+1)
+			offs := varOffs[c]
+			if cap(offs) < nRows+1 {
+				offs = make([]uint32, nRows+1)
+			} else {
+				offs = offs[:nRows+1]
+			}
+			varOffs[c] = offs
 			pos := uint64(0)
 			data := cv.Data
 			for r := range nRows {
@@ -422,25 +432,17 @@ func (view *VZT1FrameView) decodeRows(
 			if pos != uint64(len(data)) {
 				return 0, ErrVZT1BadDescriptor
 			}
-			varOffs[c] = offs
 		}
 	}
 
 	for c := range wantCols {
 		cv := &view.Cols[c]
-		col := bufs[c]
-		if cap(col) < keep {
-			col = make([]query.Cell, keep)
-		} else {
-			col = col[:keep]
-		}
-		bufs[c] = col
+		col := cols[c][origLen : origLen+keep]
 
 		if cv.Flags&VZT1ColFlagAllNull != 0 {
 			for i := range keep {
 				col[i] = query.NullCell()
 			}
-			dst.SetColumn(c, col)
 			continue
 		}
 		switch cv.Encoding {
@@ -512,7 +514,6 @@ func (view *VZT1FrameView) decodeRows(
 				for i := range keep {
 					col[i] = query.NullCell()
 				}
-				dst.SetColumn(c, col)
 				continue
 			}
 			offs := varOffs[c]
@@ -548,8 +549,8 @@ func (view *VZT1FrameView) decodeRows(
 		default:
 			return 0, ErrVZT1BadDescriptor
 		}
-		dst.SetColumn(c, col)
 	}
+	dst.CommitAppend(keep)
 	return payloadBytes, nil
 }
 

@@ -153,6 +153,27 @@ func encodeMaskedCol(dst []byte, pos int, c *storeio.RawMaskedColumnStream) int 
 	return pos
 }
 
+func countBitsRange(mask []byte, start, end int) int {
+	if start >= end {
+		return 0
+	}
+	sb := start >> 3
+	eb := end >> 3
+	if sb == eb {
+		lo := byte(0xff << uint(start&7))
+		hi := byte((1 << uint(end&7)) - 1)
+		return bits.OnesCount8(mask[sb] & lo & hi)
+	}
+	count := bits.OnesCount8(mask[sb] >> uint(start&7))
+	for i := sb + 1; i < eb; i++ {
+		count += bits.OnesCount8(mask[i])
+	}
+	if rem := uint(end & 7); rem != 0 {
+		count += bits.OnesCount8(mask[eb] & byte((1<<rem)-1))
+	}
+	return count
+}
+
 func popcountValidMask(mask []byte, rows int) (int, bool) {
 	if rows <= 0 || len(mask) != (rows+7)/8 {
 		return 0, false
@@ -297,9 +318,52 @@ func (d *PassthroughDecoder) DecodeStructuralColumnInto(col int, dst *storeio.St
 	return nil
 }
 
-func (d *PassthroughDecoder) countCol(col int, fn func(v *storeio.RawStreamView) (int, error)) (int, error) {
+func (d *PassthroughDecoder) hasFrameSelection() bool {
+	return d.keepMask != nil || d.skipRows > 0 || d.rows != d.physRows
+}
+
+func (d *PassthroughDecoder) applyFrameSelection(dst []uint32) []uint32 {
+	if len(dst) == 0 || !d.hasFrameSelection() {
+		return dst
+	}
+	if d.keepMask != nil {
+		mask := d.keepMask
+		out := 0
+		for _, r := range dst {
+			if int(r) < d.physRows && (mask[r>>3]>>(r&7))&1 != 0 {
+				dst[out] = r
+				out++
+			}
+		}
+		return dst[:out]
+	}
+	lo := uint32(d.skipRows)
+	hi := uint32(d.skipRows + d.rows)
+	out := 0
+	for _, r := range dst {
+		if r >= lo && r < hi {
+			dst[out] = r
+			out++
+		}
+	}
+	return dst[:out]
+}
+
+func (d *PassthroughDecoder) countCol(
+	col int,
+	countFn func(v *storeio.RawStreamView) (int, error),
+	filterFn func(v *storeio.RawStreamView, out []uint32) ([]uint32, error),
+) (int, error) {
 	if col < 0 || col >= d.numCols {
 		return 0, ErrCorrupt
+	}
+	if d.hasFrameSelection() && filterFn != nil {
+		var err error
+		d.countScratch, err = d.filterColInto(col, d.countScratch[:0], filterFn)
+		if err != nil {
+			return 0, err
+		}
+		return len(d.countScratch), nil
 	}
 	if d.multiShape {
 		total := 0
@@ -308,7 +372,7 @@ func (d *PassthroughDecoder) countCol(col int, fn func(v *storeio.RawStreamView)
 			if d.colMaskModes[idx] == storeio.RawColAbsent {
 				continue
 			}
-			n, err := fn(&d.cols[idx])
+			n, err := countFn(&d.cols[idx])
 			if err != nil {
 				return 0, ErrCorrupt
 			}
@@ -319,7 +383,7 @@ func (d *PassthroughDecoder) countCol(col int, fn func(v *storeio.RawStreamView)
 	if len(d.colMaskModes) != 0 && d.colMaskModes[col] == storeio.RawColAbsent {
 		return 0, nil
 	}
-	n, err := fn(&d.cols[col])
+	n, err := countFn(&d.cols[col])
 	if err != nil {
 		return 0, ErrCorrupt
 	}
@@ -347,58 +411,67 @@ func (d *PassthroughDecoder) filterColInto(
 	if len(d.colMaskModes) != 0 && d.colMaskModes[col] == storeio.RawColMasked {
 		mapDenseOrdinalsInPlace(dst, d.colMasks[col])
 	}
+	if d.hasFrameSelection() {
+		dst = d.applyFrameSelection(dst)
+	}
 	return dst, nil
 }
 
-// CountIntRange counts rows with column col in [lo, hi] directly on compressed
+// CountIntRange counts emitted rows with column col in [lo, hi] directly on compressed
 // wire bytes (supporting unmasked, masked union, and multi-shape frames).
 func (d *PassthroughDecoder) CountIntRange(col int, lo, hi int64) (int, error) {
 	return d.countCol(col, func(v *storeio.RawStreamView) (int, error) {
 		return v.CountIntRange(lo, hi)
+	}, func(v *storeio.RawStreamView, out []uint32) ([]uint32, error) {
+		return v.FilterIntRangeInto(out, lo, hi)
 	})
 }
 
-// FilterIntRangeInto appends ascending leaf row indices with column col in
-// [lo, hi] directly into dst[:0] (zero allocs warm).
+// FilterIntRangeInto appends ascending physical row indices (within the frame
+// selection) with column col in [lo, hi] directly into dst[:0] (zero allocs warm).
 func (d *PassthroughDecoder) FilterIntRangeInto(col int, dst []uint32, lo, hi int64) ([]uint32, error) {
 	return d.filterColInto(col, dst, func(v *storeio.RawStreamView, out []uint32) ([]uint32, error) {
 		return v.FilterIntRangeInto(out, lo, hi)
 	})
 }
 
-// CountTimestampRange counts rows with StructuralTimestamp column col in the
+// CountTimestampRange counts emitted rows with StructuralTimestamp column col in the
 // given nanosecond interval directly on compressed wire bytes.
 func (d *PassthroughDecoder) CountTimestampRange(col int, loNanos, hiNanos int64, loIncl, hiIncl bool) (int, error) {
 	return d.countCol(col, func(v *storeio.RawStreamView) (int, error) {
 		return v.CountTimestampRange(loNanos, hiNanos, loIncl, hiIncl)
+	}, func(v *storeio.RawStreamView, out []uint32) ([]uint32, error) {
+		return v.FilterTimestampRangeInto(out, loNanos, hiNanos, loIncl, hiIncl)
 	})
 }
 
-// FilterTimestampRangeInto appends ascending leaf row indices whose timestamp
-// column col falls in the given nanosecond interval directly into dst[:0].
+// FilterTimestampRangeInto appends ascending physical row indices (within the
+// frame selection) whose timestamp column col falls in the given nanosecond interval.
 func (d *PassthroughDecoder) FilterTimestampRangeInto(col int, dst []uint32, loNanos, hiNanos int64, loIncl, hiIncl bool) ([]uint32, error) {
 	return d.filterColInto(col, dst, func(v *storeio.RawStreamView, out []uint32) ([]uint32, error) {
 		return v.FilterTimestampRangeInto(out, loNanos, hiNanos, loIncl, hiIncl)
 	})
 }
 
-// CountDictEq counts rows whose dictionary column col exactly equals needle.
+// CountDictEq counts emitted rows whose dictionary column col exactly equals needle.
 func (d *PassthroughDecoder) CountDictEq(col int, needle []byte) (int, error) {
 	return d.countCol(col, func(v *storeio.RawStreamView) (int, error) {
 		return v.CountDictEq(needle)
+	}, func(v *storeio.RawStreamView, out []uint32) ([]uint32, error) {
+		return v.FilterDictEqInto(out, needle)
 	})
 }
 
-// FilterDictEqInto appends ascending leaf row indices whose dictionary column
-// col exactly equals needle directly into dst[:0].
+// FilterDictEqInto appends ascending physical row indices (within the frame
+// selection) whose dictionary column col exactly equals needle directly into dst[:0].
 func (d *PassthroughDecoder) FilterDictEqInto(col int, dst []uint32, needle []byte) ([]uint32, error) {
 	return d.filterColInto(col, dst, func(v *storeio.RawStreamView, out []uint32) ([]uint32, error) {
 		return v.FilterDictEqInto(out, needle)
 	})
 }
 
-// FilterDictInInto appends ascending leaf row indices whose dictionary column
-// col matches any element in needles, using caller-owned scratch bitset.
+// FilterDictInInto appends ascending physical row indices (within the frame
+// selection) whose dictionary column col matches any element in needles.
 func (d *PassthroughDecoder) FilterDictInInto(col int, dst []uint32, needles [][]byte, scratch []uint64) ([]uint32, []uint64, error) {
 	dst, err := d.filterColInto(col, dst, func(v *storeio.RawStreamView, out []uint32) ([]uint32, error) {
 		var e error
@@ -408,47 +481,52 @@ func (d *PassthroughDecoder) FilterDictInInto(col int, dst []uint32, needles [][
 	return dst, scratch, err
 }
 
-// CountIPEq counts rows whose binary IP column col equals addr[:size].
+// CountIPEq counts emitted rows whose binary IP column col equals addr[:size].
 func (d *PassthroughDecoder) CountIPEq(col int, addr [16]byte, size uint8) (int, error) {
 	return d.countCol(col, func(v *storeio.RawStreamView) (int, error) {
 		return v.CountIPEq(addr, size)
+	}, func(v *storeio.RawStreamView, out []uint32) ([]uint32, error) {
+		return v.FilterIPEqInto(out, addr, size)
 	})
 }
 
-// FilterIPEqInto appends ascending leaf row indices whose binary IP column col
-// equals addr[:size] directly into dst[:0].
+// FilterIPEqInto appends ascending physical row indices (within the frame
+// selection) whose binary IP column col equals addr[:size] directly into dst[:0].
 func (d *PassthroughDecoder) FilterIPEqInto(col int, dst []uint32, addr [16]byte, size uint8) ([]uint32, error) {
 	return d.filterColInto(col, dst, func(v *storeio.RawStreamView, out []uint32) ([]uint32, error) {
 		return v.FilterIPEqInto(out, addr, size)
 	})
 }
 
-// CountUUIDEq counts rows whose binary UUID column col equals uuid.
+// CountUUIDEq counts emitted rows whose binary UUID column col equals uuid.
 func (d *PassthroughDecoder) CountUUIDEq(col int, uuid [16]byte) (int, error) {
 	return d.countCol(col, func(v *storeio.RawStreamView) (int, error) {
 		return v.CountUUIDEq(uuid)
+	}, func(v *storeio.RawStreamView, out []uint32) ([]uint32, error) {
+		return v.FilterUUIDEqInto(out, uuid)
 	})
 }
 
-// FilterUUIDEqInto appends ascending leaf row indices whose binary UUID column
-// col equals uuid directly into dst[:0].
+// FilterUUIDEqInto appends ascending physical row indices (within the frame
+// selection) whose binary UUID column col equals uuid directly into dst[:0].
 func (d *PassthroughDecoder) FilterUUIDEqInto(col int, dst []uint32, uuid [16]byte) ([]uint32, error) {
 	return d.filterColInto(col, dst, func(v *storeio.RawStreamView, out []uint32) ([]uint32, error) {
 		return v.FilterUUIDEqInto(out, uuid)
 	})
 }
 
-// CountALPDecimalRange counts rows whose StructuralALP exact JSON decimal
+// CountALPDecimalRange counts emitted rows whose StructuralALP exact JSON decimal
 // column col lies in [lo, hi] directly on compressed wire bytes.
 func (d *PassthroughDecoder) CountALPDecimalRange(col int, lo, hi storeio.ALPDecimal, loIncl, hiIncl bool) (int, error) {
 	return d.countCol(col, func(v *storeio.RawStreamView) (int, error) {
 		return v.CountALPDecimalRange(lo, hi, loIncl, hiIncl)
+	}, func(v *storeio.RawStreamView, out []uint32) ([]uint32, error) {
+		return v.FilterALPDecimalRangeInto(out, lo, hi, loIncl, hiIncl)
 	})
 }
 
-// FilterALPDecimalRangeInto appends ascending leaf row indices whose
-// StructuralALP exact JSON decimal column col lies in [lo, hi] directly into
-// dst[:0] with zero ASCII formatting and zero heap allocations warm.
+// FilterALPDecimalRangeInto appends ascending physical row indices (within the
+// frame selection) whose StructuralALP exact JSON decimal column col lies in [lo, hi].
 func (d *PassthroughDecoder) FilterALPDecimalRangeInto(col int, dst []uint32, lo, hi storeio.ALPDecimal, loIncl, hiIncl bool) ([]uint32, error) {
 	return d.filterColInto(col, dst, func(v *storeio.RawStreamView, out []uint32) ([]uint32, error) {
 		return v.FilterALPDecimalRangeInto(out, lo, hi, loIncl, hiIncl)
@@ -479,11 +557,14 @@ func (d *PassthroughDecoder) filterMultiShapeInto(
 		if mode == storeio.RawColMasked {
 			mapDenseOrdinalsInPlace(d.filterScratch, d.colMasks[idx])
 		}
-		dst = mapShapeOrdinalsToRowsInto(dst, d.filterScratch, d.shapeCodes, int(d.shapeWidth), d.rows, s)
+		dst = mapShapeOrdinalsToRowsInto(dst, d.filterScratch, d.shapeCodes, int(d.shapeWidth), d.physRows, s)
 		shapesMatched++
 	}
 	if shapesMatched > 1 {
 		slices.Sort(dst)
+	}
+	if d.hasFrameSelection() {
+		dst = d.applyFrameSelection(dst)
 	}
 	return dst, nil
 }

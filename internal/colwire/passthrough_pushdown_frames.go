@@ -38,10 +38,10 @@ func (d *PassthroughDecoder) ShapeCount() int {
 	return d.shapeCount
 }
 
-// ShapeRows returns the row count belonging to shape.
+// ShapeRows returns the physical row count belonging to shape.
 func (d *PassthroughDecoder) ShapeRows(shape int) int {
 	if !d.multiShape {
-		return d.rows
+		return d.physRows
 	}
 	return d.shapeRows[shape]
 }

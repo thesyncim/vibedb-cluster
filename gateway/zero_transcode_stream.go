@@ -14,7 +14,7 @@ import (
 	"github.com/thesyncim/vibekit/crc32c"
 )
 
-// VZT1 ("Vibe Zero-Transcode v1") is a zero-copy, zero-unsafe, CRC32C-protected
+// VZT1 ("Vibe Zero-Transcode") is a zero-copy, zero-unsafe, CRC32C-protected
 // columnar tunnel bridging encoded storage chunks (VPK/VCS1/raw typed streams
 // or validated CWPT passthrough frames) directly onto the wire without row
 // materialization, JSON encoding, or intermediate heap copies.
@@ -23,13 +23,13 @@ import (
 //
 //	Header (32 bytes):
 //	  [0:4]   magic      = "VZT1"
-//	  [4]     version    = 1 (uint8)
+//	  [4]     version    = 2 (uint8)
 //	  [5]     flags      = uint8 (VZT1Flag*)
 //	  [6:8]   colCount   = uint16
 //	  [8:12]  rowCount   = uint32
 //	  [12:16] keepRows   = uint32 (popcount(selMask) if VZT1FlagHasSelMask, else rowCount)
 //	  [16:20] chunkSeq   = uint32
-//	  [20:24] metaLen    = uint32 (pushdown section + colCount*20 descriptors)
+//	  [20:24] metaLen    = uint32 (pushdown section + colCount*8 descriptors)
 //	  [24:28] payloadLen = uint32 (contiguous raw column null masks + payloads)
 //	  [28:32] headerCRC  = uint32 (Castagnoli CRC32C of header[0:28])
 //
@@ -38,19 +38,17 @@ import (
 //	  VZT1FlagHasBloom:   one complete DBLM1 frame (header, CRC32C and optional blocks)
 //	  VZT1FlagHasBWV1:    bwv1Len(u32) | bwv1Bytes(bwv1Len)
 //
-//	Column descriptors (colCount * 20 bytes inside metaLen):
+//	Column descriptors (colCount * 8 bytes inside metaLen):
 //	  [0]     encoding   = uint8 (VZT1Encoding or storeio.RawStreamKind)
 //	  [1]     subKind    = uint8
 //	  [2]     colFlags   = uint8 (VZT1ColFlag*)
 //	  [3]     reserved   = uint8 (must be 0)
-//	  [4:8]   nullOff    = uint32 (offset within payload; 0 when no null mask)
-//	  [8:12]  nullLen    = uint32 (ceil(rowCount/8) when VZT1ColFlagHasNullMask, else 0)
-//	  [12:16] dataOff    = uint32 (offset within payload)
-//	  [16:20] dataLen    = uint32 (raw encoded column payload byte length)
+//	  [4:8]   end        = uint32 (exclusive end of [nullMask || data] relative to payload base)
 //
 //	Payload (payloadLen bytes):
-//	  Concatenated column null masks and raw payloads in strictly monotonic
-//	  non-overlapping descriptor order.
+//	  Concatenated column null masks and raw payloads in descriptor order.
+//	  Each column spans [prevEnd, end), starting with ceil(rowCount/8) null-mask
+//	  bytes when VZT1ColFlagHasNullMask is set, followed by raw payload bytes.
 //
 //	Trailer (4 bytes):
 //	  frameCRC = uint32 (Castagnoli CRC32C of frame[0 : 32 + metaLen + payloadLen])
@@ -60,11 +58,11 @@ const (
 	vzt1Magic2 = 'T'
 	vzt1Magic3 = '1'
 
-	vzt1Version         byte = 1
+	vzt1Version         byte = 2
 	vzt1HeaderLen            = 32
 	vzt1HeaderCRCOff         = 28
 	vzt1TrailerLen           = 4
-	vzt1ColDescLen           = 20
+	vzt1ColDescLen           = 8
 	vzt1BWV1HdrLen           = 4
 	vzt1DefaultMaxFrame      = 64 << 20 // 64 MiB
 )
@@ -462,34 +460,22 @@ func EncodeVZT1Into(dst []byte, spec *VZT1ChunkSpec) ([]byte, error) {
 		pos += copy(dst[pos:], spec.BWV1)
 	}
 
-	// Column descriptors.
+	// Column descriptors (8 bytes each: tag bytes + exclusive cumulative end).
 	payCursor := uint32(0)
 	for i := range spec.Cols {
 		c := &spec.Cols[i]
 		cf := c.Flags
-		var nullOff, nullLen uint32
 		if len(c.NullMask) > 0 || cf&VZT1ColFlagHasNullMask != 0 {
 			cf |= VZT1ColFlagHasNullMask
-			nullOff = payCursor
-			nullLen = uint32(wantNullBytes)
-			payCursor += nullLen
+			payCursor += uint32(wantNullBytes)
 		}
-		dataOff := payCursor
-		dataLen := uint32(len(c.Data))
-		if dataLen == 0 {
-			dataOff = 0
-		} else {
-			payCursor += dataLen
-		}
+		payCursor += uint32(len(c.Data))
 		d := dst[pos : pos+vzt1ColDescLen]
 		d[0] = c.Encoding
 		d[1] = c.SubKind
 		d[2] = cf
 		d[3] = 0
-		binary.LittleEndian.PutUint32(d[4:8], nullOff)
-		binary.LittleEndian.PutUint32(d[8:12], nullLen)
-		binary.LittleEndian.PutUint32(d[12:16], dataOff)
-		binary.LittleEndian.PutUint32(d[16:20], dataLen)
+		binary.LittleEndian.PutUint32(d[4:8], payCursor)
 		pos += vzt1ColDescLen
 	}
 
@@ -632,7 +618,7 @@ func DecodeVZT1ViewInto(src []byte, limits VZT1Limits, dst *VZT1FrameView) ([]by
 		cols = make([]VZT1ColumnView, 0, colCount)
 	}
 	wantNullLen := vzt1MaskBytes(rowCount)
-	payCursor := uint64(0)
+	prevEnd := uint64(0)
 	for c := 0; c < int(colCount); c++ {
 		d := meta[mpos : mpos+vzt1ColDescLen]
 		mpos += vzt1ColDescLen
@@ -642,35 +628,32 @@ func DecodeVZT1ViewInto(src []byte, limits VZT1Limits, dst *VZT1FrameView) ([]by
 		if d[3] != 0 || cf&^vzt1KnownColFlags != 0 {
 			return nil, ErrVZT1BadDescriptor
 		}
-		nullOff := uint64(binary.LittleEndian.Uint32(d[4:8]))
-		nullLen := uint64(binary.LittleEndian.Uint32(d[8:12]))
-		dataOff := uint64(binary.LittleEndian.Uint32(d[12:16]))
-		dataLen := uint64(binary.LittleEndian.Uint32(d[16:20]))
-
-		var nullMask []byte
-		if cf&VZT1ColFlagHasNullMask != 0 {
-			if nullLen != wantNullLen || nullOff != payCursor || nullLen > payloadLen-payCursor {
-				return nil, ErrVZT1BadDescriptor
-			}
-			nullMask = payload[nullOff : nullOff+nullLen : nullOff+nullLen]
-			payCursor += nullLen
-		} else if nullOff != 0 || nullLen != 0 {
+		end := uint64(binary.LittleEndian.Uint32(d[4:8]))
+		if end < prevEnd || end > payloadLen {
 			return nil, ErrVZT1BadDescriptor
 		}
-
-		if (cf&VZT1ColFlagAllNull != 0 || cf&VZT1ColFlagEmpty != 0) && dataLen != 0 {
+		span := end - prevEnd
+		var maskBytes uint64
+		if cf&VZT1ColFlagHasNullMask != 0 {
+			maskBytes = wantNullLen
+		}
+		if maskBytes > span {
 			return nil, ErrVZT1BadDescriptor
+		}
+		dataBytes := span - maskBytes
+		if (cf&VZT1ColFlagAllNull != 0 || cf&VZT1ColFlagEmpty != 0) && dataBytes != 0 {
+			return nil, ErrVZT1BadDescriptor
+		}
+		var nullMask []byte
+		if maskBytes > 0 {
+			nullMask = payload[prevEnd : prevEnd+maskBytes : prevEnd+maskBytes]
 		}
 		var data []byte
-		if dataLen > 0 {
-			if dataOff != payCursor || dataLen > payloadLen-payCursor {
-				return nil, ErrVZT1BadDescriptor
-			}
-			data = payload[dataOff : dataOff+dataLen : dataOff+dataLen]
-			payCursor += dataLen
-		} else if dataOff != 0 {
-			return nil, ErrVZT1BadDescriptor
+		if dataBytes > 0 {
+			dataStart := prevEnd + maskBytes
+			data = payload[dataStart:end:end]
 		}
+		prevEnd = end
 		cols = append(cols, VZT1ColumnView{
 			Encoding: enc,
 			SubKind:  subKind,
@@ -679,7 +662,7 @@ func DecodeVZT1ViewInto(src []byte, limits VZT1Limits, dst *VZT1FrameView) ([]by
 			Data:     data,
 		})
 	}
-	if payCursor != payloadLen {
+	if prevEnd != payloadLen {
 		return nil, ErrVZT1BadDescriptor
 	}
 
