@@ -152,3 +152,70 @@ func BenchmarkRichDirectory(b *testing.B) {
 		})
 	}
 }
+
+func FuzzVZT1CompactDir(f *testing.F) {
+	f.Add(uint8(4), uint8(8), uint8(0x55), []byte("VZT1\x02\x00"))
+	f.Add(uint8(0), uint8(0), uint8(0), []byte{})
+	f.Add(uint8(16), uint8(1), uint8(0xff), []byte{0, 1, 2, 3, 4, 5, 6, 7})
+
+	f.Fuzz(func(t *testing.T, rawCols uint8, rawRows uint8, flagSeed uint8, rawBytes []byte) {
+		// 1. Arbitrary raw bytes must fail closed without panicking.
+		var view VZT1FrameView
+		_, _ = DecodeVZT1ViewInto(rawBytes, VZT1Limits{MaxFrameBytes: 1 << 20, MaxCols: 256, MaxRows: 4096}, &view)
+
+		// 2. Structured round-trip across column mixes.
+		ncols := int(rawCols % 17)
+		rows := int(rawRows % 17)
+		maskBytes := (rows + 7) / 8
+		cols := make([]VZT1ColumnInput, ncols)
+		for i := range ncols {
+			mode := (int(flagSeed) + i*5) % 4
+			switch mode {
+			case 0:
+				cols[i] = VZT1ColumnInput{Encoding: VZT1EncRawI64, Flags: VZT1ColFlagEmpty}
+			case 1:
+				cols[i] = VZT1ColumnInput{Encoding: VZT1EncRawBytes, Flags: VZT1ColFlagAllNull}
+			case 2:
+				data := make([]byte, rows*8)
+				for j := range data {
+					data[j] = byte(i*13 + j)
+				}
+				cols[i] = VZT1ColumnInput{Encoding: VZT1EncRawI64, Data: data}
+			case 3:
+				if rows == 0 {
+					cols[i] = VZT1ColumnInput{Encoding: VZT1EncRawI64, Flags: VZT1ColFlagEmpty}
+					continue
+				}
+				nm := make([]byte, maskBytes)
+				nm[0] = 0x01
+				data := make([]byte, rows*8)
+				cols[i] = VZT1ColumnInput{Encoding: VZT1EncRawI64, Flags: VZT1ColFlagHasNullMask, NullMask: nm, Data: data}
+			}
+		}
+		frame, err := EncodeVZT1Into(nil, &VZT1ChunkSpec{RowCount: uint32(rows), Cols: cols})
+		if err != nil {
+			t.Fatalf("EncodeVZT1Into(cols=%d rows=%d): %v", ncols, rows, err)
+		}
+		rest, err := DecodeVZT1ViewInto(frame, VZT1Limits{}, &view)
+		if err != nil || len(rest) != 0 || int(view.ColCount) != ncols || int(view.RowCount) != rows {
+			t.Fatalf("DecodeVZT1ViewInto: err=%v rest=%d cols=%d/%d rows=%d/%d", err, len(rest), view.ColCount, ncols, view.RowCount, rows)
+		}
+		for i, c := range cols {
+			if c.Flags&VZT1ColFlagEmpty != 0 || c.Flags&VZT1ColFlagAllNull != 0 {
+				if view.Cols[i].Data != nil {
+					t.Fatalf("col %d expected nil Data", i)
+				}
+			} else if !bytes.Equal(view.Cols[i].Data, c.Data) {
+				t.Fatalf("col %d data mismatch", i)
+			}
+		}
+		// 3. Re-signed single-byte mutation must fail closed without panicking.
+		if len(rawBytes) > 0 && len(frame) > vzt1HeaderLen+vzt1TrailerLen {
+			mut := append([]byte(nil), frame...)
+			idx := vzt1HeaderLen + int(rawBytes[0])%(len(frame)-vzt1HeaderLen-vzt1TrailerLen)
+			mut[idx] ^= 0x01 | rawBytes[0]
+			resignVZT1(mut)
+			_, _ = DecodeVZT1ViewInto(mut, VZT1Limits{}, &view)
+		}
+	})
+}

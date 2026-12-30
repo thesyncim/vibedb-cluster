@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math/bits"
+	"unicode/utf8"
 
 	"github.com/thesyncim/vibejson/x/byteview"
 
@@ -176,36 +177,17 @@ func (d *deccur) resultRows(resp *ShardResponse, columns int, bounds resultBound
 		return nil
 	}
 	if colwire.IsPassthrough(d.b) || isCSBA(d.b) {
-		if ws != nil && cap(ws.cwptBuf) > 0 {
-			cw, rest, err := decodeCWPTToColwireInto(ws.cwptBuf[:0], d.b, limits, true)
-			if err != nil {
-				ws.cwptBuf = cw[:0]
-				return errBadResultRows
-			}
-			ws.cwptBuf = cw
-			if _, err := ws.decoder.ReadRows(&ws.rows, cw, limits); err != nil {
-				return errBadResultRows
-			}
-			d.b = rest
-			resp.Rows = ws.rows
-			return nil
-		}
-		cw, rest, err := decodeCWPTToColwireInto(nil, d.b, limits, false)
-		if err != nil {
-			return errBadResultRows
-		}
 		if ws != nil {
-			ws.cwptBuf = cw
-			if _, err := ws.decoder.ReadRows(&ws.rows, cw, limits); err != nil {
+			rest, err := decodeCWPTIntoRows(&ws.rows, &ws.cwptBuf, d.b, limits)
+			if err != nil {
 				return errBadResultRows
 			}
 			d.b = rest
 			resp.Rows = ws.rows
 			return nil
 		}
-		decoder := resultDecoderPool.Get()
-		_, err = decoder.ReadRows(&resp.Rows, cw, limits)
-		resultDecoderPool.Put(decoder)
+		var arena []byte
+		rest, err := decodeCWPTIntoRows(&resp.Rows, &arena, d.b, limits)
 		if err != nil {
 			return errBadResultRows
 		}
@@ -351,38 +333,160 @@ func scanAdaptiveStream(src []byte, limits colwire.DecodeLimits) (rows int, rest
 	return total, src, nil
 }
 
-type cwptToColwireScratch struct {
+const (
+	cwptMaxDecimalDigits = 16
+	cwptMaxDecimalScale  = 22
+)
+
+var cwptPow10 = [...]float64{
+	1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10,
+	1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+}
+
+func parseDecimalCWPT(raw []byte) (int64, int, bool) {
+	i := 0
+	negative := false
+	if len(raw) != 0 && raw[0] == '-' {
+		negative = true
+		i = 1
+	}
+	if i >= len(raw) || raw[i]-'0' > 9 || (raw[i] == '0' && i+1 < len(raw) && raw[i+1] != '.') {
+		return 0, 0, false
+	}
+	var u uint64
+	dot := -1
+	if len(raw) <= cwptMaxDecimalDigits+1 {
+		for ; i < len(raw); i++ {
+			if d := raw[i] - '0'; d <= 9 {
+				u = u*10 + uint64(d)
+			} else if raw[i] == '.' && dot < 0 {
+				dot = i
+			} else {
+				return 0, 0, false
+			}
+		}
+	}
+	digits := 0
+	for ; i < len(raw); i++ {
+		c := raw[i]
+		if d := c - '0'; d <= 9 {
+			if u != 0 || d != 0 {
+				digits++
+			}
+			if digits > cwptMaxDecimalDigits {
+				return 0, 0, false
+			}
+			u = u*10 + uint64(d)
+			continue
+		}
+		if c != '.' || dot >= 0 {
+			return 0, 0, false
+		}
+		dot = i
+	}
+	scale := len(raw) - dot - 1
+	if dot < 0 || scale == 0 || scale > cwptMaxDecimalScale || u >= 1<<53 || (negative && u == 0) {
+		return 0, 0, false
+	}
+	m := int64(u)
+	if negative {
+		m = -m
+	}
+	return m, scale, true
+}
+
+func isPlainJSONStringContent(b []byte) bool {
+	hasNonASCII := false
+	for _, ch := range b {
+		if ch < 0x20 || ch == '"' || ch == '\\' {
+			return false
+		}
+		if ch >= 0x80 {
+			hasNonASCII = true
+		}
+	}
+	return !hasNonASCII || utf8.Valid(b)
+}
+
+// parseCWPTCell converts a canonical JSON spelling into a query.Cell.
+// Caller guarantees raw lives in *arena (3-index clipped) or in the wire frame
+// src, never in pooled decoder scratch.
+func parseCWPTCell(raw []byte, arena *[]byte) (query.Cell, error) {
+	n := len(raw)
+	if n == 0 {
+		return query.Cell{}, errBadResultRows
+	}
+	switch raw[0] {
+	case '"':
+		if n >= 2 && raw[n-1] == '"' && isPlainJSONStringContent(raw[1:n-1]) {
+			return query.QuotedStringCell(raw), nil
+		}
+	case 'n':
+		if n == 4 && string(raw) == "null" {
+			return query.NullCell(), nil
+		}
+	case 't':
+		if n == 4 && string(raw) == "true" {
+			return query.BoolCell(true), nil
+		}
+	case 'f':
+		if n == 5 && string(raw) == "false" {
+			return query.BoolCell(false), nil
+		}
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		if m, scale, ok := parseDecimalCWPT(raw); ok {
+			return query.FloatSpellingCell(float64(m)/cwptPow10[scale], raw), nil
+		}
+	}
+	return query.ParseJSONCellInto(raw, arena)
+}
+
+type cwptDecodeScratch struct {
 	dec         colwire.PassthroughDecoder
 	blkWS       colwire.PassthroughBlockScratch
 	blocks      []storeio.ColumnBlock
-	outputs     []int
-	spelled     [][]byte
-	spans       [][2]int
-	cellBuf     []byte
+	keepIdx     []int
+	denseIdx    []int
+	presentRows []int
+	ints        []int64
+	dictEntries [][]byte
+	dictCells   []query.Cell
+	dictParsed  []uint8
 	shapeNext   []int
 	shapeLastSR []int
 	shapeDense  []int
-	buf         []byte
 	csbDec      *colwire.StreamBatchDecoder
 	csbSpec     []colwire.StreamColSpec
 	csbOut      colwire.StreamBatchOutput
 	csbNullOff  []int
 }
 
-var cwptToColwirePool = memlife.NewPool(nil, (*cwptToColwireScratch).reset)
+var cwptDecodePool = memlife.NewPool(nil, (*cwptDecodeScratch).reset)
 
-func (s *cwptToColwireScratch) reset() bool {
-	if !poolResultShape(s.dec.Rows(), cap(s.outputs)) || cap(s.shapeNext) > maxPooledResultCells ||
-		cap(s.shapeDense) > maxPooledResultCells || cap(s.csbSpec) > maxPooledResultColumns {
+func (s *cwptDecodeScratch) reset() bool {
+	if !poolResultShape(s.dec.Rows(), cap(s.blocks)) ||
+		cap(s.keepIdx) > maxPooledResultCells ||
+		cap(s.denseIdx) > maxPooledResultCells ||
+		cap(s.presentRows) > maxPooledResultCells ||
+		cap(s.ints) > maxPooledResultCells ||
+		cap(s.dictEntries) > maxPooledResultCells ||
+		cap(s.dictCells) > maxPooledResultCells ||
+		cap(s.dictParsed) > maxPooledResultCells ||
+		cap(s.shapeNext) > maxPooledResultCells ||
+		cap(s.shapeDense) > maxPooledResultCells ||
+		cap(s.csbSpec) > maxPooledResultColumns {
 		return false
 	}
 	s.dec.Release()
 	s.blkWS.Release()
 	s.blocks = memlife.ResetSlice(s.blocks[:cap(s.blocks)], maxPooledResultColumns)
-	s.spelled = memlife.ResetSlice(s.spelled[:cap(s.spelled)], maxPooledResultColumns)
-	s.spans = memlife.ReuseCap(s.spans, maxPooledResultColumns)
-	s.cellBuf = memlife.ReuseBytes(s.cellBuf, maxFrameArenaBytes)
-	s.buf = memlife.ReuseBytes(s.buf, maxPooledResultBytes)
+	s.dictEntries = memlife.ResetSlice(s.dictEntries[:cap(s.dictEntries)], maxPooledResultCells)
+	s.dictCells = memlife.ResetSlice(s.dictCells[:cap(s.dictCells)], maxPooledResultCells)
+	s.keepIdx = s.keepIdx[:0]
+	s.denseIdx = s.denseIdx[:0]
+	s.presentRows = s.presentRows[:0]
+	s.ints = s.ints[:0]
+	s.dictParsed = s.dictParsed[:0]
 	if s.csbDec != nil {
 		s.csbDec.Reset()
 	}
@@ -405,66 +509,51 @@ func (s *cwptToColwireScratch) reset() bool {
 	return true
 }
 
-func (s *cwptToColwireScratch) flushSpelledRow(w *resultWriter, ncols int) error {
-	for c := range ncols {
-		if s.spans[c][0] < 0 {
-			s.spelled[c] = nil
-		} else {
-			s.spelled[c] = s.cellBuf[s.spans[c][0]:s.spans[c][1]]
+func checkCWPTLimits(nrows, ncols, total int, limits colwire.DecodeLimits) bool {
+	if nrows < 0 || ncols <= 0 {
+		return false
+	}
+	if limits.Rows > 0 && (uint64(total) >= uint64(limits.Rows) || uint64(nrows) > uint64(limits.Rows)-uint64(total)) {
+		return false
+	}
+	if limits.Cells > 0 && nrows != 0 {
+		maxRowsByCells := uint64(limits.Cells) / uint64(ncols)
+		if uint64(total) >= maxRowsByCells || uint64(nrows) > maxRowsByCells-uint64(total) {
+			return false
 		}
 	}
-	return w.AppendSpellings(s.spelled, s.outputs)
+	return true
 }
 
-func (s *cwptToColwireScratch) ensureSpelled(ncols int) {
-	s.spelled = resizeSlice(s.spelled, ncols)
-	s.spans = resizeSlice(s.spans, ncols)
-}
-
-func decodeCWPTToColwireInto(dst, src []byte, limits colwire.DecodeLimits, useCallerDst bool) ([]byte, []byte, error) {
-	s := cwptToColwirePool.Get()
-	ncols, total := limits.Columns, 0
+func decodeCWPTIntoRows(dst *colwire.Rows, arena *[]byte, src []byte, limits colwire.DecodeLimits) ([]byte, error) {
+	ncols := limits.Columns
+	dst.Reset(ncols)
+	*arena = (*arena)[:0]
+	if ncols <= 0 {
+		return nil, errBadResultRows
+	}
+	s := cwptDecodePool.Get()
+	total := 0
 	defer func() {
-		// The last frame can be much smaller than the earlier frames
-		// that sized the decoder's internal workspace.
 		if poolResultShape(total, ncols) {
-			cwptToColwirePool.Put(s)
+			cwptDecodePool.Put(s)
 		}
 	}()
 	s.dec.MaxRows = limits.Rows
 	s.dec.MaxBytes = limits.Bytes
-	if cap(s.outputs) < ncols {
-		s.outputs = make([]int, ncols)
-	} else {
-		s.outputs = s.outputs[:ncols]
-	}
-	for i := range ncols {
-		s.outputs[i] = i
-	}
-	baseBuf := s.buf[:0]
-	if useCallerDst {
-		baseBuf = dst[:0]
-	}
-	w := beginResultRows(baseBuf, ncols, limits.Bytes)
-	finishErr := func() ([]byte, []byte, error) {
-		out, _ := w.finishRead(errBadResultRows)
-		if useCallerDst {
-			return out[:0], nil, errBadResultRows
-		}
-		s.buf = out
-		return nil, nil, errBadResultRows
+	finishErr := func() ([]byte, error) {
+		dst.Reset(ncols)
+		*arena = (*arena)[:0]
+		return nil, errBadResultRows
 	}
 	rem := src
 	for colwire.IsPassthrough(rem) || isCSBA(rem) {
 		if isCSBA(rem) {
 			colTypes, nullColMask, nullRows, csb2Frame, nrows, _, next, perr := parseCSBAFrame(rem, limits)
-			if perr != nil {
+			if perr != nil || !checkCWPTLimits(nrows, ncols, total, limits) {
 				return finishErr()
 			}
 			rem = next
-			if limits.Rows > 0 && nrows > limits.Rows-total {
-				return finishErr()
-			}
 			total += nrows
 			if nrows == 0 {
 				continue
@@ -501,33 +590,80 @@ func decodeCWPTToColwireInto(dst, src []byte, limits colwire.DecodeLimits, useCa
 					s.csbNullOff[c] = -1
 				}
 			}
-			s.ensureSpelled(ncols)
-			for r := range nrows {
-				s.cellBuf = s.cellBuf[:0]
-				for c := range ncols {
-					if bmOff := s.csbNullOff[c]; bmOff >= 0 && (nullRows[bmOff+(r>>3)]>>(r&7))&1 != 0 {
-						s.spans[c] = [2]int{-1, -1}
-						continue
+			origLen := dst.Len()
+			cols := dst.EnsureAppend(ncols, nrows)
+			for c := range ncols {
+				out := cols[c][origLen : origLen+nrows]
+				bmOff := s.csbNullOff[c]
+				hasNull := bmOff >= 0
+				switch colwire.StreamColType(colTypes[c]) {
+				case colwire.StreamColInt64:
+					ints := s.csbOut.Cols[c].Ints
+					if !hasNull {
+						for r := range nrows {
+							out[r] = query.Int64Cell(ints[r])
+						}
+					} else {
+						bm := nullRows[bmOff : bmOff+rowMaskBytes]
+						for r := range nrows {
+							if (bm[r>>3]>>(uint(r)&7))&1 != 0 {
+								out[r] = query.NullCell()
+							} else {
+								out[r] = query.Int64Cell(ints[r])
+							}
+						}
 					}
-					start := len(s.cellBuf)
-					switch colwire.StreamColType(colTypes[c]) {
-					case colwire.StreamColInt64:
-						s.cellBuf = appendInt64ASCII(s.cellBuf, s.csbOut.Cols[c].Ints[r])
-					case colwire.StreamColDecimal:
-						s.cellBuf = append(s.cellBuf, s.csbOut.Cols[c].Strings[r]...)
-					case colwire.StreamColDict, colwire.StreamColStructural:
-						s.cellBuf = appendQuotedJSON(s.cellBuf, s.csbOut.Cols[c].Strings[r])
-					default:
-						return finishErr()
+				case colwire.StreamColDecimal:
+					strs := s.csbOut.Cols[c].Strings
+					for r := range nrows {
+						if hasNull && (nullRows[bmOff+(r>>3)]>>(uint(r)&7))&1 != 0 {
+							out[r] = query.NullCell()
+							continue
+						}
+						raw := strs[r]
+						start := len(*arena)
+						*arena = append(*arena, raw...)
+						end := len(*arena)
+						owned := (*arena)[start:end:end]
+						if m, scale, ok := parseDecimalCWPT(owned); ok {
+							out[r] = query.FloatSpellingCell(float64(m)/cwptPow10[scale], owned)
+						} else {
+							cell, err := query.ParseJSONCellInto(owned, arena)
+							if err != nil {
+								return finishErr()
+							}
+							out[r] = cell
+						}
 					}
-					s.spans[c] = [2]int{start, len(s.cellBuf)}
+				case colwire.StreamColDict, colwire.StreamColStructural:
+					strs := s.csbOut.Cols[c].Strings
+					for r := range nrows {
+						if hasNull && (nullRows[bmOff+(r>>3)]>>(uint(r)&7))&1 != 0 {
+							out[r] = query.NullCell()
+							continue
+						}
+						raw := strs[r]
+						if !isPlainJSONStringContent(raw) {
+							return finishErr()
+						}
+						start := len(*arena)
+						*arena = append(*arena, '"')
+						*arena = append(*arena, raw...)
+						*arena = append(*arena, '"')
+						end := len(*arena)
+						out[r] = query.QuotedStringCell((*arena)[start:end:end])
+					}
+				default:
+					return finishErr()
 				}
-				if err := s.flushSpelledRow(&w, ncols); err != nil {
+				if limits.Bytes > 0 && len(*arena) > limits.Bytes {
 					return finishErr()
 				}
 			}
+			dst.CommitAppend(nrows)
 			continue
 		}
+
 		// A shorter frame can hide columns and masks from the next Release.
 		s.dec.Release()
 		var err error
@@ -536,107 +672,451 @@ func decodeCWPTToColwireInto(dst, src []byte, limits colwire.DecodeLimits, useCa
 			return finishErr()
 		}
 		rows := s.dec.Rows()
-		if limits.Rows > 0 && rows > limits.Rows-total {
+		if !checkCWPTLimits(rows, ncols, total, limits) {
 			return finishErr()
 		}
 		total += rows
+		if rows == 0 {
+			continue
+		}
 		keepMask := s.dec.KeepMask()
-		if !s.dec.IsMultiShape() && s.dec.SkipRows() == 0 && keepMask == nil {
+		origLen := dst.Len()
+		cols := dst.EnsureAppend(ncols, rows)
+
+		if !s.dec.IsMultiShape() && keepMask == nil {
+			// Single-shape without row mask (covers SkipRows == 0, SkipRows > 0, and cross streams).
 			blocks, err := s.dec.DecodeToBlocks(s.blocks, &s.blkWS)
 			if err != nil {
 				return finishErr()
 			}
 			s.blocks = blocks
-			if err := w.AppendBlocks(rows, blocks, s.outputs); err != nil {
-				return finishErr()
-			}
-		} else {
-			sc := s.dec.ShapeCount()
-			s.shapeNext = resizeSlice(s.shapeNext, sc)
-			clear(s.shapeNext)
-			denseSlots := sc * ncols
-			s.shapeLastSR = resizeSlice(s.shapeLastSR, denseSlots)
-			s.shapeDense = resizeSlice(s.shapeDense, denseSlots)
-			clear(s.shapeLastSR)
-			clear(s.shapeDense)
-			skip := s.dec.SkipRows()
-			if s.dec.IsMultiShape() {
-				for r := range skip {
-					s.shapeNext[s.dec.RowShape(r)]++
-				}
-			} else {
-				s.shapeNext[0] = skip
-			}
-			s.ensureSpelled(ncols)
-			totalLoop := rows
-			if keepMask != nil {
-				totalLoop = len(keepMask) * 8
-			}
-			emitted := 0
-			for r := range totalLoop {
-				if keepMask != nil && emitted >= rows {
-					break
-				}
-				sh := s.dec.RowShape(skip + r)
-				sr := s.shapeNext[sh]
-				s.shapeNext[sh] = sr + 1
-				if keepMask != nil && (keepMask[r>>3]>>(r&7))&1 == 0 {
-					continue
-				}
-				emitted++
-				s.cellBuf = s.cellBuf[:0]
-				for c := range ncols {
-					v, mode, mask := s.dec.ShapeColumn(sh, c)
-					switch mode {
-					case storeio.RawColAbsent:
-						s.spans[c] = [2]int{-1, -1}
-					case storeio.RawColAllPresent:
-						start := len(s.cellBuf)
-						var ok bool
-						if s.cellBuf, ok = v.AppendRow(s.cellBuf, sr); !ok {
-							return finishErr()
+			for c := range ncols {
+				out := cols[c][origLen : origLen+rows]
+				blk := &blocks[c]
+				switch blk.Kind {
+				case storeio.ColumnBlockMissing:
+					for r := range rows {
+						out[r] = query.NullCell()
+					}
+				case storeio.ColumnBlockInts:
+					if blk.Nulls == nil {
+						for r := range rows {
+							out[r] = query.Int64Cell(blk.Ints[r])
 						}
-						s.spans[c] = [2]int{start, len(s.cellBuf)}
-					case storeio.RawColMasked:
-						if (mask[sr>>3]>>(sr&7))&1 == 0 {
-							s.spans[c] = [2]int{-1, -1}
+					} else {
+						dense := 0
+						for r := range rows {
+							if (blk.Nulls[r>>6]>>(uint(r)&63))&1 != 0 {
+								out[r] = query.NullCell()
+							} else {
+								out[r] = query.Int64Cell(blk.Ints[dense])
+								dense++
+							}
+						}
+					}
+				case storeio.ColumnBlockDict:
+					nDict := len(blk.Entries)
+					s.dictCells = resizeSlice(s.dictCells, nDict)
+					s.dictParsed = resizeSlice(s.dictParsed, nDict)
+					clear(s.dictParsed)
+					if blk.Nulls == nil {
+						for r := range rows {
+							id := int(blk.Codes[r])
+							if uint(id) >= uint(nDict) {
+								return finishErr()
+							}
+							if s.dictParsed[id] == 0 {
+								cell, perr := parseCWPTCell(blk.Entries[id], arena)
+								if perr != nil {
+									return finishErr()
+								}
+								s.dictCells[id] = cell
+								s.dictParsed[id] = 1
+							}
+							out[r] = s.dictCells[id]
+						}
+					} else {
+						dense := 0
+						for r := range rows {
+							if (blk.Nulls[r>>6]>>(uint(r)&63))&1 != 0 {
+								out[r] = query.NullCell()
+								continue
+							}
+							id := int(blk.Codes[dense])
+							dense++
+							if uint(id) >= uint(nDict) {
+								return finishErr()
+							}
+							if s.dictParsed[id] == 0 {
+								cell, perr := parseCWPTCell(blk.Entries[id], arena)
+								if perr != nil {
+									return finishErr()
+								}
+								s.dictCells[id] = cell
+								s.dictParsed[id] = 1
+							}
+							out[r] = s.dictCells[id]
+						}
+					}
+				case storeio.ColumnBlockJSON:
+					for r := range rows {
+						if blk.Nulls != nil && (blk.Nulls[r>>6]>>(uint(r)&63))&1 != 0 {
+							out[r] = query.NullCell()
 							continue
 						}
-						slot := sh*ncols + c
-						dense := s.shapeDense[slot] + countMaskBitsRange(mask, s.shapeLastSR[slot], sr)
-						s.shapeLastSR[slot] = sr + 1
-						s.shapeDense[slot] = dense + 1
-						start := len(s.cellBuf)
-						var ok bool
-						if s.cellBuf, ok = v.AppendRow(s.cellBuf, dense); !ok {
+						sp := blk.Spans[r]
+						start := len(*arena)
+						*arena = append(*arena, blk.Data[sp.Start:sp.End]...)
+						end := len(*arena)
+						owned := (*arena)[start:end:end]
+						cell, perr := parseCWPTCell(owned, arena)
+						if perr != nil {
 							return finishErr()
 						}
-						s.spans[c] = [2]int{start, len(s.cellBuf)}
-					default:
-						return finishErr()
+						out[r] = cell
 					}
+				default:
+					return finishErr()
 				}
-				if err := s.flushSpelledRow(&w, ncols); err != nil {
+				if limits.Bytes > 0 && len(*arena) > limits.Bytes {
 					return finishErr()
 				}
 			}
+			dst.CommitAppend(rows)
+			continue
 		}
-	}
-	out, _ := w.finishRead(nil)
-	if useCallerDst {
-		if limits.Bytes > 0 && len(out) > limits.Bytes {
-			return out[:0], nil, errBadResultRows
+
+		if !s.dec.IsMultiShape() && keepMask != nil {
+			// Single-shape with row mask: selective column gathers directly into colwire.Rows.
+			s.keepIdx = resizeSlice(s.keepIdx, rows)
+			k := 0
+			for i, b := range keepMask {
+				for b != 0 && k < rows {
+					bit := bits.TrailingZeros8(b)
+					s.keepIdx[k] = i*8 + bit
+					k++
+					b &= b - 1
+				}
+			}
+			if k != rows {
+				return finishErr()
+			}
+			for c := range ncols {
+				out := cols[c][origLen : origLen+rows]
+				v, mode, colMask := s.dec.ShapeColumn(0, c)
+				if mode == storeio.RawColAbsent {
+					for r := range rows {
+						out[r] = query.NullCell()
+					}
+					continue
+				}
+				if mode != storeio.RawColAllPresent && mode != storeio.RawColMasked {
+					return finishErr()
+				}
+				switch {
+				case v.IsIntStream():
+					if mode == storeio.RawColAllPresent {
+						if rows*4 <= v.Rows() {
+							vals, handled, derr := v.DecodeSelectedIntsInto(s.ints, s.keepIdx)
+							if derr != nil {
+								return finishErr()
+							}
+							if handled {
+								s.ints = vals
+								for r := range rows {
+									out[r] = query.Int64Cell(vals[r])
+								}
+								break
+							}
+						}
+						vals, derr := v.DecodeInts(s.ints)
+						if derr != nil {
+							return finishErr()
+						}
+						s.ints = vals
+						for r, lr := range s.keepIdx {
+							out[r] = query.Int64Cell(vals[lr])
+						}
+					} else {
+						s.denseIdx = s.denseIdx[:0]
+						s.presentRows = s.presentRows[:0]
+						mc := denseMaskCursor{mask: colMask}
+						for r, lr := range s.keepIdx {
+							di, ok := mc.next(lr)
+							if !ok {
+								out[r] = query.NullCell()
+								continue
+							}
+							s.denseIdx = append(s.denseIdx, di)
+							s.presentRows = append(s.presentRows, r)
+						}
+						if len(s.denseIdx) == 0 {
+							break
+						}
+						if len(s.denseIdx)*4 <= v.Rows() {
+							vals, handled, derr := v.DecodeSelectedIntsInto(s.ints, s.denseIdx)
+							if derr != nil {
+								return finishErr()
+							}
+							if handled {
+								s.ints = vals
+								for i, r := range s.presentRows {
+									out[r] = query.Int64Cell(vals[i])
+								}
+								break
+							}
+						}
+						vals, derr := v.DecodeInts(s.ints)
+						if derr != nil {
+							return finishErr()
+						}
+						s.ints = vals
+						for i, r := range s.presentRows {
+							out[r] = query.Int64Cell(vals[s.denseIdx[i]])
+						}
+					}
+				case v.Kind() == storeio.RawStreamDictionary:
+					entries, derr := v.DecodeDictionaryEntries(s.dictEntries)
+					if derr != nil {
+						return finishErr()
+					}
+					s.dictEntries = entries
+					nDict := len(entries)
+					s.dictCells = resizeSlice(s.dictCells, nDict)
+					s.dictParsed = resizeSlice(s.dictParsed, nDict)
+					clear(s.dictParsed)
+					if mode == storeio.RawColAllPresent {
+						if rows*4 <= v.Rows() {
+							codes, cerr := v.DecodeSelectedDictionaryCodesInto(s.ints, s.keepIdx)
+							if cerr != nil {
+								return finishErr()
+							}
+							s.ints = codes
+							for r := range rows {
+								id := int(codes[r])
+								if uint(id) >= uint(nDict) {
+									return finishErr()
+								}
+								if s.dictParsed[id] == 0 {
+									cell, perr := parseCWPTCell(entries[id], arena)
+									if perr != nil {
+										return finishErr()
+									}
+									s.dictCells[id] = cell
+									s.dictParsed[id] = 1
+								}
+								out[r] = s.dictCells[id]
+							}
+						} else {
+							codes, cerr := v.DecodeDictionaryCodes(s.ints)
+							if cerr != nil {
+								return finishErr()
+							}
+							s.ints = codes
+							for r, lr := range s.keepIdx {
+								id := int(codes[lr])
+								if uint(id) >= uint(nDict) {
+									return finishErr()
+								}
+								if s.dictParsed[id] == 0 {
+									cell, perr := parseCWPTCell(entries[id], arena)
+									if perr != nil {
+										return finishErr()
+									}
+									s.dictCells[id] = cell
+									s.dictParsed[id] = 1
+								}
+								out[r] = s.dictCells[id]
+							}
+						}
+					} else {
+						s.denseIdx = s.denseIdx[:0]
+						s.presentRows = s.presentRows[:0]
+						mc := denseMaskCursor{mask: colMask}
+						for r, lr := range s.keepIdx {
+							di, ok := mc.next(lr)
+							if !ok {
+								out[r] = query.NullCell()
+								continue
+							}
+							s.denseIdx = append(s.denseIdx, di)
+							s.presentRows = append(s.presentRows, r)
+						}
+						if len(s.denseIdx) == 0 {
+							break
+						}
+						if len(s.denseIdx)*4 <= v.Rows() {
+							codes, cerr := v.DecodeSelectedDictionaryCodesInto(s.ints, s.denseIdx)
+							if cerr != nil {
+								return finishErr()
+							}
+							s.ints = codes
+							for i, r := range s.presentRows {
+								id := int(codes[i])
+								if uint(id) >= uint(nDict) {
+									return finishErr()
+								}
+								if s.dictParsed[id] == 0 {
+									cell, perr := parseCWPTCell(entries[id], arena)
+									if perr != nil {
+										return finishErr()
+									}
+									s.dictCells[id] = cell
+									s.dictParsed[id] = 1
+								}
+								out[r] = s.dictCells[id]
+							}
+						} else {
+							codes, cerr := v.DecodeDictionaryCodes(s.ints)
+							if cerr != nil {
+								return finishErr()
+							}
+							s.ints = codes
+							for i, r := range s.presentRows {
+								id := int(codes[s.denseIdx[i]])
+								if uint(id) >= uint(nDict) {
+									return finishErr()
+								}
+								if s.dictParsed[id] == 0 {
+									cell, perr := parseCWPTCell(entries[id], arena)
+									if perr != nil {
+										return finishErr()
+									}
+									s.dictCells[id] = cell
+									s.dictParsed[id] = 1
+								}
+								out[r] = s.dictCells[id]
+							}
+						}
+					}
+				case v.Kind() == storeio.RawStreamStructural || v.Kind() == storeio.RawStreamAlphabet:
+					if mode == storeio.RawColAllPresent {
+						for r, lr := range s.keepIdx {
+							start := len(*arena)
+							var ok bool
+							*arena, ok = v.AppendRow(*arena, lr)
+							if !ok {
+								return finishErr()
+							}
+							end := len(*arena)
+							cell, perr := parseCWPTCell((*arena)[start:end:end], arena)
+							if perr != nil {
+								return finishErr()
+							}
+							out[r] = cell
+						}
+					} else {
+						mc := denseMaskCursor{mask: colMask}
+						for r, lr := range s.keepIdx {
+							di, ok := mc.next(lr)
+							if !ok {
+								out[r] = query.NullCell()
+								continue
+							}
+							start := len(*arena)
+							*arena, ok = v.AppendRow(*arena, di)
+							if !ok {
+								return finishErr()
+							}
+							end := len(*arena)
+							cell, perr := parseCWPTCell((*arena)[start:end:end], arena)
+							if perr != nil {
+								return finishErr()
+							}
+							out[r] = cell
+						}
+					}
+				default:
+					return finishErr()
+				}
+				if limits.Bytes > 0 && len(*arena) > limits.Bytes {
+					return finishErr()
+				}
+			}
+			dst.CommitAppend(rows)
+			continue
 		}
-		return out, rem, nil
+
+		// Multi-shape frame (with optional skip or keepMask).
+		sc := s.dec.ShapeCount()
+		s.shapeNext = resizeSlice(s.shapeNext, sc)
+		clear(s.shapeNext)
+		denseSlots := sc * ncols
+		s.shapeLastSR = resizeSlice(s.shapeLastSR, denseSlots)
+		s.shapeDense = resizeSlice(s.shapeDense, denseSlots)
+		clear(s.shapeLastSR)
+		clear(s.shapeDense)
+		skip := s.dec.SkipRows()
+		for r := range skip {
+			s.shapeNext[s.dec.RowShape(r)]++
+		}
+		totalLoop := rows
+		if keepMask != nil {
+			totalLoop = len(keepMask) * 8
+		}
+		emitted := 0
+		for r := range totalLoop {
+			if keepMask != nil && emitted >= rows {
+				break
+			}
+			sh := s.dec.RowShape(skip + r)
+			sr := s.shapeNext[sh]
+			s.shapeNext[sh] = sr + 1
+			if keepMask != nil && (keepMask[r>>3]>>(r&7))&1 == 0 {
+				continue
+			}
+			dstRow := origLen + emitted
+			emitted++
+			for c := range ncols {
+				v, mode, mask := s.dec.ShapeColumn(sh, c)
+				switch mode {
+				case storeio.RawColAbsent:
+					cols[c][dstRow] = query.NullCell()
+				case storeio.RawColAllPresent:
+					start := len(*arena)
+					var ok bool
+					*arena, ok = v.AppendRow(*arena, sr)
+					if !ok {
+						return finishErr()
+					}
+					end := len(*arena)
+					cell, perr := parseCWPTCell((*arena)[start:end:end], arena)
+					if perr != nil {
+						return finishErr()
+					}
+					cols[c][dstRow] = cell
+				case storeio.RawColMasked:
+					if (mask[sr>>3]>>(sr&7))&1 == 0 {
+						cols[c][dstRow] = query.NullCell()
+						continue
+					}
+					slot := sh*ncols + c
+					dense := s.shapeDense[slot] + countMaskBitsRange(mask, s.shapeLastSR[slot], sr)
+					s.shapeLastSR[slot] = sr + 1
+					s.shapeDense[slot] = dense + 1
+					start := len(*arena)
+					var ok bool
+					*arena, ok = v.AppendRow(*arena, dense)
+					if !ok {
+						return finishErr()
+					}
+					end := len(*arena)
+					cell, perr := parseCWPTCell((*arena)[start:end:end], arena)
+					if perr != nil {
+						return finishErr()
+					}
+					cols[c][dstRow] = cell
+				default:
+					return finishErr()
+				}
+			}
+			if limits.Bytes > 0 && len(*arena) > limits.Bytes {
+				return finishErr()
+			}
+		}
+		dst.CommitAppend(emitted)
 	}
-	s.buf = out
-	if limits.Bytes > 0 && len(out) > limits.Bytes {
-		return nil, nil, errBadResultRows
-	}
-	// Copy to an owned slice so resp.Rows outlives the pooled scratch buffer.
-	owned := make([]byte, len(out))
-	copy(owned, out)
-	return owned, rem, nil
+	return rem, nil
 }
 
 func (d *deccur) responseColumns(ws *ResponseDecodeWorkspace) []Column {
@@ -813,33 +1293,4 @@ func ownResult(cursor query.Cursor, columns int) colwire.Rows {
 		run.SetRun(&cursor, columns, n)
 		rows.AppendOwned(&run, n)
 	}
-}
-
-func appendInt64ASCII(dst []byte, v int64) []byte {
-	var buf [20]byte
-	i := len(buf)
-	neg := v < 0
-	u := uint64(v)
-	if neg {
-		u = -u
-	}
-	for {
-		i--
-		buf[i] = byte('0' + u%10)
-		u /= 10
-		if u == 0 {
-			break
-		}
-	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return append(dst, buf[i:]...)
-}
-
-func appendQuotedJSON(dst, raw []byte) []byte {
-	dst = append(dst, '"')
-	dst = append(dst, raw...)
-	return append(dst, '"')
 }
