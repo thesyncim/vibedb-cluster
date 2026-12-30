@@ -12,10 +12,10 @@ github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZb
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
 github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=
 github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
-github.com/thesyncim/vibecodec v0.13.8 h1:lRWEo2laqB95G7lIeIUHyel+9q9bqjGUCDQ722pl8a8=
-github.com/thesyncim/vibecodec v0.13.8/go.mod h1:4DW6DYd5YGoKigtAmz1tFxcA80Xvvwy83/bIolISc/U=
-github.com/thesyncim/vibedb v0.0.0-20261230215412-c9cfe2390f53 h1:VysbKuNNgNp5j2lVQInvNWBCFFNkgDceC5uX4dwdsc4=
-github.com/thesyncim/vibedb v0.0.0-20261230215412-c9cfe2390f53/go.mod h1:mYH7krTgXhWOgEp6z68YSahgIhejfcQt7iTm5R1FHoM=
+github.com/thesyncim/vibecodec v0.13.10 h1:zZdvvuw+rADPd5F1Au1Zm+XSDAOlgMG1VR873O14xCY=
+github.com/thesyncim/vibecodec v0.13.10/go.mod h1:4DW6DYd5YGoKigtAmz1tFxcA80Xvvwy83/bIolISc/U=
+github.com/thesyncim/vibedb v0.0.0-20261230230720-16351edb02b9 h1:QBUjsAJzrDqVTeWvVDCwwxp0JT6H8F8rCSEWA54pt5I=
+github.com/thesyncim/vibedb v0.0.0-20261230230720-16351edb02b9/go.mod h1:YyQSW2HkJUBHvH83l8y+u9Y2YrObDQaNH9bycPHtGKI=
 github.com/thesyncim/vibedb-corpus v0.3.1 h1:8NNNVteiVRdLp8vU0dc++bk630tppD6ontcswTtBVu8=
 github.com/thesyncim/vibedb-corpus v0.3.1/go.mod h1:kHv1q+j7Otp9+TKu5hN+Fe1IJKvqPtELAgMmuytIESw=
 github.com/thesyncim/vibedb-ext v0.12.7 h1:wbTUz7i89S1zWZuVBKi8/YTGGkX9H3AxVL3V3cGgtV8=
