@@ -73,12 +73,14 @@ func TestShardControlProtocolZeroAllocs(t *testing.T) {
 	if err := WriteRequest(io.Discard, &req); err != nil {
 		t.Fatal(err)
 	}
-	if allocs := testing.AllocsPerRun(100, func() {
-		if err := WriteRequest(io.Discard, &req); err != nil {
-			panic(err)
+	if !raceEnabled {
+		if allocs := testing.AllocsPerRun(100, func() {
+			if err := WriteRequest(io.Discard, &req); err != nil {
+				panic(err)
+			}
+		}); allocs != 0 {
+			t.Fatalf("WriteRequest allocs = %.2f, want 0", allocs)
 		}
-	}); allocs != 0 {
-		t.Fatalf("WriteRequest allocs = %.2f, want 0", allocs)
 	}
 }
 
