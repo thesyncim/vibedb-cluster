@@ -170,13 +170,13 @@ func (w *clusterInsert) open(
 }
 
 // Each implements stmt.Source.
-func (w *clusterInsert) Each(_ context.Context, c *tableaccess.Changes, emit func() error) error {
+func (w *clusterInsert) Each(_ context.Context, c *tableaccess.Changes, dst stmt.Emitter) error {
 	start := 0
 	for i, end := range w.ends {
 		c.Insert(w.key[start:end:end], w.docs[i])
 		start = end
 		if c.Len() == w.batch {
-			if err := emit(); err != nil {
+			if err := dst.Emit(); err != nil {
 				return err
 			}
 		}
@@ -184,7 +184,7 @@ func (w *clusterInsert) Each(_ context.Context, c *tableaccess.Changes, emit fun
 	if w.refused == nil {
 		return nil
 	}
-	if err := emit(); err != nil {
+	if err := dst.Emit(); err != nil {
 		return err
 	}
 	return w.refused

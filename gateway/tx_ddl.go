@@ -313,6 +313,7 @@ type sessionDDLState struct {
 	seqEntries []ddlSeqEntry
 
 	alteredDeferredWrites []deferredClusterWrite
+	rbacCleanups          []rbacPostDDLCleanup
 }
 
 type sessionDDLSavepoint struct {
@@ -477,6 +478,7 @@ func (st *sessionDDLState) clone() *sessionDDLState {
 		sequences:             cloneUint32Bytemap(st.sequences),
 		seqEntries:            slices.Clone(st.seqEntries),
 		alteredDeferredWrites: slices.Clone(st.alteredDeferredWrites),
+		rbacCleanups:          slices.Clone(st.rbacCleanups),
 	}
 	if len(st.tableEntries) > 0 {
 		out.tableEntries = make([]ddlTableEntry, len(st.tableEntries))

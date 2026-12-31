@@ -81,7 +81,7 @@ type matViewRows struct {
 	batch   []byte // the rows the changes lend
 }
 
-func (r *matViewRows) Each(ctx context.Context, changes *tableaccess.Changes, emit func() error) (err error) {
+func (r *matViewRows) Each(ctx context.Context, changes *tableaccess.Changes, dst dml.Emitter) (err error) {
 	reader := r.session.matViewReader()
 	defer func() { err = errors.Join(err, reader.Close()) }()
 	stmt, err := reader.Prepare(ctx, r.query)
@@ -126,7 +126,7 @@ func (r *matViewRows) Each(ctx context.Context, changes *tableaccess.Changes, em
 		r.batch = append(r.batch, '}')
 		if held := changes.Len(); held == replicatedstate.MaxDistinctMutations ||
 			held > 0 && len(r.batch) > clusterMatViewMaxBatchBytes {
-			if err := emit(); err != nil {
+			if err := dst.Emit(); err != nil {
 				return err
 			}
 			r.batch = append(r.batch[:0], r.batch[start:]...)

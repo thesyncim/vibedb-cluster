@@ -214,6 +214,25 @@ func (work *sessionDDLState) checkReferencedTable(table string, drop bool) error
 	return nil
 }
 
+func (work *sessionDDLState) shadowDeclarations() []ReplicatedTableDeclaration {
+	decls := make([]ReplicatedTableDeclaration, 0, len(work.tableEntries))
+	for i := range work.tableEntries {
+		e := &work.tableEntries[i]
+		if e.flags&ddlTblShadow == 0 {
+			continue
+		}
+		declSQL := e.shadowDecl
+		if declSQL == "" {
+			declSQL = synthesizeCreateTableSQLFromInfo(e.shadowInfo)
+		}
+		decls = append(decls, ReplicatedTableDeclaration{
+			Table:       e.name,
+			CreateTable: declSQL,
+		})
+	}
+	return decls
+}
+
 func (work *sessionDDLState) stageDropTable(
 	text string,
 	drop *sqlast.DropTableStmt,
@@ -358,6 +377,12 @@ func (d sessionDDL) stageAlterTable(
 		if genCol := clusterdriver.ColumnReferencedByGeneratedSQL(ct.Columns, ptr); genCol != "" {
 			return driver.Result{}, fmt.Errorf("%w: cannot drop column %q of table %q because generated column %q depends on it", driver.ErrDependentObjects, colName, table, genCol)
 		}
+		if err := checkDDLColumnFKDependency(table, colName, ptr, "drop", work.shadowDeclarations(), ct, &ct.Columns[idx]); err != nil {
+			return driver.Result{}, err
+		}
+		if err := pruneDDLColumnChecks(table, colName, idx, ct); err != nil {
+			return driver.Result{}, err
+		}
 		ct.Columns = append(ct.Columns[:idx], ct.Columns[idx+1:]...)
 
 	case sqlast.AlterSetNotNull:
@@ -485,6 +510,16 @@ func (d sessionDDL) stageAlterTable(
 			}
 		}
 		ct.Columns[idx].Path = &sqlast.PathExpr{Segments: []sqlast.Segment{{Key: newCol}}}
+		for j := range ct.Columns {
+			if strings.TrimSpace(ct.Columns[j].CheckSQL) != "" {
+				ct.Columns[j].CheckSQL = clusterdriver.RewriteCheckColumnName(ct.Columns[j].CheckSQL, oldCol, newCol)
+			}
+		}
+		for j := range ct.CheckSQLs {
+			if strings.TrimSpace(ct.CheckSQLs[j]) != "" {
+				ct.CheckSQLs[j] = clusterdriver.RewriteCheckColumnName(ct.CheckSQLs[j], oldCol, newCol)
+			}
+		}
 
 	case sqlast.AlterRenameTable:
 		newName := alt.NewName
@@ -495,6 +530,7 @@ func (d sessionDDL) stageAlterTable(
 			return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrTableExists, newName)
 		}
 		ct.Table = newName
+		rewriteCreateTableForeignKeyRefTable(ct, table, newName)
 		canonicalSQL := renderReplicatedCreateTable(ct)
 		info, constraints, uqs, err := buildShadowTableInfoAndConstraints(canonicalSQL, ct)
 		if err != nil {
@@ -541,6 +577,35 @@ func (d sessionDDL) stageAlterTable(
 			if oldOV != nil {
 				oldOV.name = newName
 				newEntry.alteredOverlay = oldOV
+			}
+		}
+		for i := range work.tableEntries {
+			other := &work.tableEntries[i]
+			if other.flags&ddlTblShadow == 0 || other.name == newName {
+				continue
+			}
+			fkChanged := false
+			for j := range other.shadowInfo.ForeignKeys {
+				if other.shadowInfo.ForeignKeys[j].RefTable == table {
+					other.shadowInfo.ForeignKeys[j].RefTable = newName
+					fkChanged = true
+				}
+			}
+			if other.shadowDecl != "" {
+				var op sqlast.Parser
+				var otherStmt sqlast.Statement
+				if op.ParseStatement(&otherStmt, other.shadowDecl) == nil && otherStmt.CreateTable != nil {
+					if rewriteCreateTableForeignKeyRefTable(otherStmt.CreateTable, table, newName) {
+						other.shadowDecl = renderReplicatedCreateTable(otherStmt.CreateTable)
+						if other.newTable != nil {
+							other.newTable.createSQL = other.shadowDecl
+						}
+						fkChanged = true
+					}
+				}
+			}
+			if fkChanged && other.newTable != nil {
+				other.newTable.info = cloneTableInfo(other.shadowInfo)
 			}
 		}
 		work.stageCatalogDDL(newName, text)

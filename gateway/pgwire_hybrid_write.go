@@ -186,6 +186,9 @@ func (p *gatewayHybridInsertStatement) run(ctx context.Context, args []any, retR
 	if err := s.checkReady(ctx); err != nil {
 		return driver.Result{}, err
 	}
+	if !p.targetIsTemp && s.txReadOnly && s.state == driver.SessionInTransaction {
+		return driver.Result{}, driver.ErrReadOnlyTransaction
+	}
 
 	var srcRows pgwire.BackendRows
 	if err := p.sourceStmt.QueryInto(ctx, args, &srcRows); err != nil {

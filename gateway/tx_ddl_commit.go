@@ -178,7 +178,11 @@ func (d sessionDDL) commit(
 			s.endOldLeases()
 		}
 	}
-	return d.dropCommittedSequences(ctx)
+	if err := d.dropCommittedSequences(ctx); err != nil {
+		return err
+	}
+	s.applyRBACDDLCleanups(ctx, st.rbacCleanups)
+	return nil
 }
 
 func (st *sessionDDLState) checkCatalogConflicts(cur *Snapshot) error {
