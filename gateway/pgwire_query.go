@@ -163,6 +163,22 @@ func (s *postgresSession) prepareStatement(
 	}
 	boundText := text
 	if tempStmt, handled, tempErr := s.tryPrepareTemp(ctx, text, &parsed, parameterTypes, queryParameterTypes, columnTypes); handled {
+		if tempErr == nil {
+			if hi, ok := tempStmt.(*gatewayHybridInsertStatement); ok && !hi.targetIsTemp {
+				permPlan := rbacPlan
+				if len(rbacPlan.Checks) > 0 {
+					var filtered []driver.RBACRequirement
+					for _, req := range rbacPlan.Checks {
+						if req.Table != "" && req.Table != hi.targetTable && s.isTempTableRef(req.Table) {
+							continue
+						}
+						filtered = append(filtered, req)
+					}
+					permPlan.Checks = filtered
+				}
+				return s.wrapRBACStatement(tempStmt, &parsed, permPlan), nil
+			}
+		}
 		return tempStmt, tempErr
 	}
 	if parsed.Kind == sqlast.KindAnalyze {
@@ -231,14 +247,17 @@ func (s *postgresSession) prepareStatement(
 			return nil, ddlErr
 		} else if localNeeded {
 			statement := &postgresStatement{
-				session:     s,
-				compiled:    compiled,
-				tree:        tree,
-				txDDLLocal:  true,
-				explain:     parsed.Explain,
-				analyze:     parsed.Analyze,
-				paramTypes:  postgresSelectParameterTypes(compiled),
-				columnTypes: columnTypes,
+				session:        s,
+				compiled:       compiled,
+				tree:           tree,
+				txDDLLocal:     true,
+				explain:        parsed.Explain,
+				analyze:        parsed.Analyze,
+				paramTypes:     postgresSelectParameterTypes(compiled),
+				columnTypes:    columnTypes,
+				viewGeneration: viewGeneration,
+				rbacChecks:     selectRBACRequirements(rbacPlan),
+				tempEpoch:      s.tempCatalogEpoch(),
 			}
 			s.statements[statement] = struct{}{}
 			return statement, nil

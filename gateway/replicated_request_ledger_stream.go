@@ -366,23 +366,23 @@ func observeDurableRequestRecipePart(
 
 func durableRequestHeaderDigests(c *DurableRequestExecutionContract) ([14]*replication.Digest, [6]*replication.Digest, [8]*uint64) {
 	return [14]*replication.Digest{
-		&c.KeyDigest, &c.RequestDigest, &c.KernelSemanticsDigest,
-		&c.ApplyContractDigest, &c.TransactionManifestDigest,
-		&c.RetryHomeDerivationDigest, &c.ClockContractDigest,
-		&c.CoordinatorIdentityDigest, &c.SchemaManifestDigest,
-		&c.LineageForwardingDigest, &c.InitialStateDigest,
-		&c.CommitTerminalStateDigest, &c.AbortTerminalStateDigest,
-		&c.TerminalSummaryDigest,
-	}, [6]*replication.Digest{
-		&c.PinDigest, &c.RouteSchemaCertificateDigest,
-		&c.TerminalContractDigest, &c.ProtocolProgramDigest,
-		&c.ResultGrammarDigest, &c.RetirementWitnessDigest,
-	}, [8]*uint64{
-		&c.TargetCount, &c.CommitFinalWaveCount,
-		&c.AbortFinalWaveCount, &c.MaxPendingWaveBytes,
-		&c.MaxContinuationBytes, &c.MaxTerminalBytes,
-		&c.MaxActivePayloadBytes, &c.MaxActivePayloadChunks,
-	}
+			&c.KeyDigest, &c.RequestDigest, &c.KernelSemanticsDigest,
+			&c.ApplyContractDigest, &c.TransactionManifestDigest,
+			&c.RetryHomeDerivationDigest, &c.ClockContractDigest,
+			&c.CoordinatorIdentityDigest, &c.SchemaManifestDigest,
+			&c.LineageForwardingDigest, &c.InitialStateDigest,
+			&c.CommitTerminalStateDigest, &c.AbortTerminalStateDigest,
+			&c.TerminalSummaryDigest,
+		}, [6]*replication.Digest{
+			&c.PinDigest, &c.RouteSchemaCertificateDigest,
+			&c.TerminalContractDigest, &c.ProtocolProgramDigest,
+			&c.ResultGrammarDigest, &c.RetirementWitnessDigest,
+		}, [8]*uint64{
+			&c.TargetCount, &c.CommitFinalWaveCount,
+			&c.AbortFinalWaveCount, &c.MaxPendingWaveBytes,
+			&c.MaxContinuationBytes, &c.MaxTerminalBytes,
+			&c.MaxActivePayloadBytes, &c.MaxActivePayloadChunks,
+		}
 }
 
 func appendDurableRequestLogicalHeader(raw []byte, recipeBytes uint64, program DurableRequestLogicalProgram) {

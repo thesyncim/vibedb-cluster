@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"math"
 	"slices"
 	"strings"
@@ -125,12 +126,12 @@ func mergeColumnAcrossShards(
 ) (ColumnStatistics, GroupStatistics) {
 	if totalRows == 0 {
 		return ColumnStatistics{
-			Path:     colPath,
-			Distinct: queryplanner.ExactEstimate(0),
-		}, GroupStatistics{
-			Paths:    []string{colPath},
-			Distinct: queryplanner.ExactEstimate(0),
-		}
+				Path:     colPath,
+				Distinct: queryplanner.ExactEstimate(0),
+			}, GroupStatistics{
+				Paths:    []string{colPath},
+				Distinct: queryplanner.ExactEstimate(0),
+			}
 	}
 
 	mergedSketch := newAnalyzeDistinctSketch(analyzeDistinctSketchCap)
@@ -190,7 +191,7 @@ func mergeColumnAcrossShards(
 				maxVal = ca.maxVal
 			}
 		}
-		if ca.valueMapCapped {
+		if ca.valueMapCapped || ca.valueMapIncomplete {
 			anyValueCapped = true
 		}
 		ca.valueCounts.Iterate(func(val []byte, cnt uint64) bool {
@@ -288,17 +289,17 @@ func mergeColumnAcrossShards(
 	}
 
 	return ColumnStatistics{
-		Path:          colPath,
-		Distinct:      distinct,
-		NullFraction:  nullFrac,
-		AvgValueBytes: avgValBytes,
-		MostCommon:    mostCommon,
-		Histogram:     histogram,
-	}, GroupStatistics{
-		Paths:      []string{colPath},
-		Distinct:   groupDistinct,
-		MostCommon: groupMCV,
-	}
+			Path:          colPath,
+			Distinct:      distinct,
+			NullFraction:  nullFrac,
+			AvgValueBytes: avgValBytes,
+			MostCommon:    mostCommon,
+			Histogram:     histogram,
+		}, GroupStatistics{
+			Paths:      []string{colPath},
+			Distinct:   groupDistinct,
+			MostCommon: groupMCV,
+		}
 }
 
 // scaleSampledDistinct applies the Haas-Stokes / PostgreSQL analyze.c
@@ -457,24 +458,14 @@ func buildAnalyzeHistogram(
 		return nil
 	}
 	slices.SortFunc(entries, func(a, b weightedScalarEntry) int {
-		av := byteview.String(a.value)
-		bv := byteview.String(b.value)
-		cmp, err := queryplanner.CompareCanonicalScalarJSON(av, bv)
-		if err != nil {
-			return bytes.Compare(a.value, b.value)
-		}
-		return cmp
+		return compareAnalyzeScalarValues(a.value, b.value)
 	})
 	// Deduplicate any equal canonical keys (should already be unique).
 	deduped := entries[:0]
 	for _, e := range entries {
-		if len(deduped) > 0 {
-			prev := byteview.String(deduped[len(deduped)-1].value)
-			cur := byteview.String(e.value)
-			if cmp, err := queryplanner.CompareCanonicalScalarJSON(prev, cur); err == nil && cmp == 0 {
-				deduped[len(deduped)-1].weight += e.weight
-				continue
-			}
+		if len(deduped) > 0 && compareAnalyzeScalarValues(deduped[len(deduped)-1].value, e.value) == 0 {
+			deduped[len(deduped)-1].weight += e.weight
+			continue
 		}
 		deduped = append(deduped, e)
 	}
@@ -556,4 +547,45 @@ func buildAnalyzeHistogram(
 		buckets[len(buckets)-1].Distinct = max(buckets[len(buckets)-1].Distinct, totalDistinct)
 	}
 	return buckets
+}
+
+// classifyAnalyzeScalar assigns a total type rank matching query.CompareCells
+// (null < bool < number < string < object/array < invalid).
+func classifyAnalyzeScalar(raw []byte) (rank int, validScalar bool) {
+	if len(raw) == 0 {
+		return 5, false
+	}
+	if _, err := queryplanner.CompareCanonicalScalarJSON(byteview.String(raw), byteview.String(raw)); err == nil {
+		switch raw[0] {
+		case 'n':
+			return 0, true
+		case 'f', 't':
+			return 1, true
+		case '"':
+			return 3, true
+		default:
+			return 2, true
+		}
+	}
+	if raw[0] == '{' || raw[0] == '[' {
+		return 4, false
+	}
+	return 5, false
+}
+
+// compareAnalyzeScalarValues is a strict weak order over arbitrary byte slices
+// so slices.SortFunc never observes a non-transitive cycle when valid scalars,
+// JSON containers, and malformed entries are mixed together.
+func compareAnalyzeScalarValues(a, b []byte) int {
+	ra, va := classifyAnalyzeScalar(a)
+	rb, vb := classifyAnalyzeScalar(b)
+	if ra != rb {
+		return cmp.Compare(ra, rb)
+	}
+	if va && vb {
+		if c, err := queryplanner.CompareCanonicalScalarJSON(byteview.String(a), byteview.String(b)); err == nil {
+			return c
+		}
+	}
+	return bytes.Compare(a, b)
 }

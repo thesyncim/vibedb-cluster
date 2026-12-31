@@ -238,6 +238,7 @@ func (s *postgresSession) Savepoint(ctx context.Context, name string) error {
 			return err
 		}
 		if err := s.savepointTempTx(ctx, name); err != nil {
+			_ = s.distTx.ReleaseSavepoint(ctx, name)
 			return err
 		}
 		s.ddlSavepoints = append(s.ddlSavepoints, sessionDDLSavepoint{

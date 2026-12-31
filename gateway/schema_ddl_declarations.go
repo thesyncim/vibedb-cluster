@@ -361,9 +361,17 @@ func (current *Snapshot) alterDDLDeclarationDropColumn(
 	if err := checkDDLColumnFKDependency(table, colName, ptr, "drop", declarations, ct, &ct.Columns[idx]); err != nil {
 		return false, err
 	}
-	// Enforce CHECK constraint dependencies symmetrically with the shard:
-	// checks referencing only colName are dropped with the column; checks
-	// referencing colName alongside other columns fail with 2BP01.
+	if err := pruneDDLColumnChecks(table, colName, idx, ct); err != nil {
+		return false, err
+	}
+	ct.Columns = append(ct.Columns[:idx], ct.Columns[idx+1:]...)
+	return false, nil
+}
+
+// pruneDDLColumnChecks enforces CHECK constraint dependencies symmetrically
+// with the shard: checks referencing only colName are dropped with the
+// column; checks referencing colName alongside other columns fail with 2BP01.
+func pruneDDLColumnChecks(table, colName string, idx int, ct *sqlast.CreateTableStmt) error {
 	allCols := make([]string, 0, len(ct.Columns))
 	for j := range ct.Columns {
 		if ct.Columns[j].Path != nil {
@@ -372,7 +380,7 @@ func (current *Snapshot) alterDDLDeclarationDropColumn(
 	}
 	if chk := strings.TrimSpace(ct.Columns[idx].CheckSQL); chk != "" {
 		if refsDrop, refsOther := sqldriver.ClassifyCheckColumnDependencies(chk, colName, allCols); refsDrop && refsOther {
-			return false, fmt.Errorf("%w: cannot drop column %q of table %q because a CHECK constraint depends on it", sqldriver.ErrDependentObjects, colName, table)
+			return fmt.Errorf("%w: cannot drop column %q of table %q because a CHECK constraint depends on it", sqldriver.ErrDependentObjects, colName, table)
 		}
 	}
 	var singleOtherColChecks []int
@@ -386,7 +394,7 @@ func (current *Snapshot) alterDDLDeclarationDropColumn(
 		}
 		refsDrop, refsOther := sqldriver.ClassifyCheckColumnDependencies(chk, colName, allCols)
 		if refsDrop && refsOther {
-			return false, fmt.Errorf("%w: cannot drop column %q of table %q because a CHECK constraint depends on it", sqldriver.ErrDependentObjects, colName, table)
+			return fmt.Errorf("%w: cannot drop column %q of table %q because a CHECK constraint depends on it", sqldriver.ErrDependentObjects, colName, table)
 		}
 		if refsDrop {
 			singleOtherColChecks = append(singleOtherColChecks, j)
@@ -396,7 +404,7 @@ func (current *Snapshot) alterDDLDeclarationDropColumn(
 	for k, chk := range ct.CheckSQLs {
 		refsDrop, refsOther := sqldriver.ClassifyCheckColumnDependencies(strings.TrimSpace(chk), colName, allCols)
 		if refsDrop && refsOther {
-			return false, fmt.Errorf("%w: cannot drop column %q of table %q because a CHECK constraint depends on it", sqldriver.ErrDependentObjects, colName, table)
+			return fmt.Errorf("%w: cannot drop column %q of table %q because a CHECK constraint depends on it", sqldriver.ErrDependentObjects, colName, table)
 		}
 		if refsDrop {
 			singleTableChecks = append(singleTableChecks, k)
@@ -431,8 +439,7 @@ func (current *Snapshot) alterDDLDeclarationDropColumn(
 			ct.CheckConstraints = nextExprs
 		}
 	}
-	ct.Columns = append(ct.Columns[:idx], ct.Columns[idx+1:]...)
-	return false, nil
+	return nil
 }
 
 func (current *Snapshot) alterDDLDeclarationRenameColumn(

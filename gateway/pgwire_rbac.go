@@ -946,17 +946,33 @@ func (p *postgresRBACStatement) applyPostDDLCleanup(ctx context.Context) {
 	if p.session == nil || p.session.backend == nil || !p.session.backend.rbacEnabled() {
 		return
 	}
-	mgr := p.session.backend.rbacManager()
-	_ = mgr.mutate(ctx, p.session.authority, func(cur driver.RBACCatalogSnapshot) (driver.RBACCatalogSnapshot, bool, error) {
-		if p.cleanup.dropName != "" {
-			next, changed := driver.ApplyRemoveObjectGrants(cur, p.cleanup.kind, p.cleanup.dropName)
-			return next, changed, nil
+	if p.session.state == driver.SessionInTransaction && p.cleanup.kind != driver.RBACObjectSequence {
+		if p.session.txDDL == nil {
+			p.session.txDDL = p.session.newTxDDLState()
 		}
-		if p.cleanup.oldName != "" && p.cleanup.newName != "" {
-			next, changed := driver.ApplyRenameObjectGrants(cur, p.cleanup.kind, p.cleanup.oldName, p.cleanup.newName)
-			return next, changed, nil
+		p.session.txDDL.rbacCleanups = append(p.session.txDDL.rbacCleanups, p.cleanup)
+		return
+	}
+	p.session.applyRBACDDLCleanups(ctx, []rbacPostDDLCleanup{p.cleanup})
+}
+
+func (s *postgresSession) applyRBACDDLCleanups(ctx context.Context, cleanups []rbacPostDDLCleanup) {
+	if len(cleanups) == 0 || s == nil || s.backend == nil || !s.backend.rbacEnabled() {
+		return
+	}
+	mgr := s.backend.rbacManager()
+	_ = mgr.mutate(ctx, s.authority, func(cur driver.RBACCatalogSnapshot) (driver.RBACCatalogSnapshot, bool, error) {
+		anyChanged := false
+		for _, c := range cleanups {
+			var changed bool
+			if c.dropName != "" {
+				cur, changed = driver.ApplyRemoveObjectGrants(cur, c.kind, c.dropName)
+			} else if c.oldName != "" && c.newName != "" {
+				cur, changed = driver.ApplyRenameObjectGrants(cur, c.kind, c.oldName, c.newName)
+			}
+			anyChanged = anyChanged || changed
 		}
-		return cur, false, nil
+		return cur, anyChanged, nil
 	})
 }
 

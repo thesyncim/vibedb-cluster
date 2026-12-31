@@ -124,19 +124,20 @@ func (s analyzeDistinctSketch) estimate(maxRows float64) Estimate {
 }
 
 type shardColumnAnalysis struct {
-	name           string
-	hasExactAgg    bool
-	exactNonNull   uint64
-	scannedNulls   uint64
-	scannedNonNull uint64
-	valueBytes     uint64
-	sketch         analyzeDistinctSketch
-	hasMin         bool
-	minVal         []byte
-	hasMax         bool
-	maxVal         []byte
-	valueCounts    bytemap.Table[uint64]
-	valueMapCapped bool
+	name               string
+	hasExactAgg        bool
+	exactNonNull       uint64
+	scannedNulls       uint64
+	scannedNonNull     uint64
+	valueBytes         uint64
+	sketch             analyzeDistinctSketch
+	hasMin             bool
+	minVal             []byte
+	hasMax             bool
+	maxVal             []byte
+	valueCounts        bytemap.Table[uint64]
+	valueMapCapped     bool
+	valueMapIncomplete bool
 }
 
 func newShardColumnAnalysis(name string) *shardColumnAnalysis {
@@ -170,12 +171,14 @@ func (c *shardColumnAnalysis) observeRawValue(raw []byte, kind byte, scratch []b
 	if kind == '{' || kind == '[' {
 		c.valueBytes += uint64(len(raw))
 		c.sketch.add(xxhash.Sum64(raw))
+		c.valueMapIncomplete = true
 		return scratch
 	}
 	canonicalBytes, err := queryplanner.AppendCanonicalScalarJSON(scratch[:0], raw)
 	if err != nil {
 		c.valueBytes += uint64(len(raw))
 		c.sketch.add(xxhash.Sum64(raw))
+		c.valueMapIncomplete = true
 		return scratch
 	}
 	c.valueBytes += uint64(len(canonicalBytes))
@@ -192,6 +195,8 @@ func (c *shardColumnAnalysis) observeRawValue(raw []byte, kind byte, scratch []b
 		} else {
 			c.updateMinMaxBytes(canonicalBytes)
 		}
+	} else {
+		c.valueMapIncomplete = true
 	}
 	return canonicalBytes
 }
