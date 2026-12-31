@@ -406,21 +406,40 @@ func (s *ftsConnScratch) scoreLocalFTS(raw string, cells []query.Cell, scores []
 		return nil, err
 	}
 	if ftsIsPureTermQuery(q) {
-		searchK := len(scores)
-		if wantK > 0 {
-			searchK = wantK
-		}
-		if hits, ok := tin.SearchShardWithGlobalStats(ix, q, searchK, &s.gs, s.scoredBuf[:0]); ok {
-			s.scoredBuf = hits
-			if wantK > 0 && len(hits) == wantK {
-				order := s.order[:0]
-				for _, hit := range hits {
-					scores[hit.Doc] = hit.Score
-					order = append(order, int(hit.Doc))
+		if wantK > 0 && len(scores) > wantK {
+			searchK := wantK + 1
+			if hits, ok := tin.SearchShardWithGlobalStats(ix, q, searchK, &s.gs, s.scoredBuf[:0]); ok {
+				s.scoredBuf = hits
+				if len(hits) < searchK {
+					for _, hit := range hits {
+						if int(hit.Doc) < len(scores) {
+							scores[hit.Doc] = hit.Score
+						}
+					}
+					return nil, nil
 				}
-				s.order = order
-				return order, nil
+				// Only early-return when no tie crosses rank wantK (matching
+				// scoreCachedFTS); otherwise fall through to full scoring so
+				// the caller's stable descending sort sees every tied row.
+				if hits[wantK-1].Score > hits[wantK].Score {
+					order := s.order[:0]
+					for _, hit := range hits[:wantK] {
+						scores[hit.Doc] = hit.Score
+						order = append(order, int(hit.Doc))
+					}
+					s.order = order
+					slices.SortFunc(order, func(a, b int) int {
+						if cmp := compareFTSScores(scores[b], scores[a]); cmp != 0 {
+							return cmp
+						}
+						return a - b
+					})
+					return order, nil
+				}
 			}
+		}
+		if hits, ok := tin.SearchShardWithGlobalStats(ix, q, len(scores), &s.gs, s.scoredBuf[:0]); ok {
+			s.scoredBuf = hits
 			for _, hit := range hits {
 				if int(hit.Doc) < len(scores) {
 					scores[hit.Doc] = hit.Score

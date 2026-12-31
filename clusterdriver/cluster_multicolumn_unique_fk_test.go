@@ -117,6 +117,14 @@ func TestValidateClusterSchemaMultiColumnUniqueAndFK(t *testing.T) {
 			name: "unique-where",
 			sql:  `CREATE UNIQUE INDEX idx_ab ON t (a, b) WHERE a IS NOT NULL`,
 		},
+		{
+			name: "create-table-exclude",
+			sql:  `CREATE TABLE t (id TEXT PRIMARY KEY, room INT, during TEXT, EXCLUDE USING gist (room WITH =))`,
+		},
+		{
+			name: "alter-add-exclude",
+			sql:  `ALTER TABLE t ADD CONSTRAINT no_overlap EXCLUDE USING gist (room WITH =)`,
+		},
 	}
 	for _, tc := range refused0A000 {
 		t.Run(tc.name, func(t *testing.T) {

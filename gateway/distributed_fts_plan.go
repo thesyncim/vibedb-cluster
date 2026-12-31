@@ -268,20 +268,21 @@ func (p *preparedFTSPlan) bind(args []any) (*boundFTSPlan, error) {
 	return &boundFTSPlan{ftsPlanCore: p.ftsPlanCore, query: tinql}, nil
 }
 
-// findSingleTopLevelMatch returns the unique non-negated ExprMatch in expr, or
-// ok=false if there are 0, >1, or any negated ==> predicate.
+// findSingleTopLevelMatch returns the unique non-negated top-level conjunctive
+// ExprMatch in expr, or ok=false if there are 0, >1, or any ExprMatch inside
+// ExprOr, ExprNot, or another non-conjunctive wrapper.
 func findSingleTopLevelMatch(expr *sqlast.Expr) (*sqlast.Expr, bool) {
 	var found *sqlast.Expr
 	count := 0
 	bad := false
-	var walk func(e *sqlast.Expr, negated bool)
-	walk = func(e *sqlast.Expr, negated bool) {
+	var walk func(e *sqlast.Expr)
+	walk = func(e *sqlast.Expr) {
 		if e == nil || bad {
 			return
 		}
 		switch e.Kind {
 		case sqlast.ExprMatch:
-			if negated || e.Negated {
+			if e.Negated {
 				bad = true
 				return
 			}
@@ -289,21 +290,52 @@ func findSingleTopLevelMatch(expr *sqlast.Expr) (*sqlast.Expr, bool) {
 			if count == 1 {
 				found = e
 			}
-		case sqlast.ExprNot:
+		case sqlast.ExprAnd:
 			for _, kid := range e.Kids {
-				walk(kid, !negated)
+				walk(kid)
 			}
 		default:
-			for _, kid := range e.Kids {
-				walk(kid, negated)
+			if exprHasMatch(e) {
+				bad = true
 			}
 		}
 	}
-	walk(expr, false)
+	walk(expr)
 	if bad || count != 1 || found == nil {
 		return nil, false
 	}
 	return found, true
+}
+
+func exprHasMatch(e *sqlast.Expr) bool {
+	if e == nil {
+		return false
+	}
+	if e.Kind == sqlast.ExprMatch || scalarHasMatch(e.ScalarLeft) || scalarHasMatch(e.ScalarRight) {
+		return true
+	}
+	for _, kid := range e.Kids {
+		if exprHasMatch(kid) {
+			return true
+		}
+	}
+	return false
+}
+
+func scalarHasMatch(e *sqlast.ScalarExpr) bool {
+	if e == nil {
+		return false
+	}
+	if scalarHasMatch(e.Left) || scalarHasMatch(e.Right) || scalarHasMatch(e.Else) {
+		return true
+	}
+	for i := range e.Whens {
+		if exprHasMatch(e.Whens[i].Predicate) ||
+			scalarHasMatch(e.Whens[i].Match) || scalarHasMatch(e.Whens[i].Result) {
+			return true
+		}
+	}
+	return false
 }
 
 // buildFTSShardSQL rewrites a single-table FTS SELECT into the shard-local SQL:
