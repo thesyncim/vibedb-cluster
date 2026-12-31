@@ -604,8 +604,8 @@ func TestGatewayDistributedFTSEdgeCases(t *testing.T) {
 			scoreCol: 1,
 		},
 		{
-			name:     "DisjunctiveWhereWithMatch",
-			sql:      `SELECT id, SCORE() FROM docs WHERE body ==> 'quantum' OR cat = 'systems' ORDER BY SCORE() DESC, id ASC LIMIT 10`,
+			name:     "ConjunctiveMatchWithOrFilter",
+			sql:      `SELECT id, SCORE() FROM docs WHERE body ==> 'quantum' AND (cat = 'physics' OR cat = 'optics') ORDER BY SCORE() DESC, id ASC LIMIT 10`,
 			scoreCol: 1,
 		},
 	}
@@ -624,6 +624,56 @@ func TestGatewayDistributedFTSEdgeCases(t *testing.T) {
 			assertFTSParity(t, tc.name, want, got, tc.scoreCol)
 		})
 	}
+
+	t.Run("NonConjunctiveMatchDeclinedByPlanner", func(t *testing.T) {
+		snap := cluster.exec.catalog.Current()
+		declined := []string{
+			`SELECT id, SCORE() FROM docs WHERE body ==> 'quantum' OR cat = 'systems' ORDER BY SCORE() DESC, id ASC LIMIT 10`,
+			`SELECT id, SCORE() FROM docs WHERE NOT (body ==> 'quantum') ORDER BY SCORE() DESC, id ASC LIMIT 10`,
+			`SELECT id, SCORE() FROM docs WHERE NOT (NOT (body ==> 'quantum')) ORDER BY SCORE() DESC, id ASC LIMIT 10`,
+			`SELECT id, SCORE() FROM docs WHERE body ==> 'quantum' AND (body ==> 'lattice' OR cat = 'systems') ORDER BY SCORE() DESC, id ASC LIMIT 10`,
+			`SELECT id, SCORE() FROM docs WHERE body ==> 'quantum' AND NOT (body ==> 'lattice') ORDER BY SCORE() DESC, id ASC LIMIT 10`,
+		}
+		for _, sqlText := range declined {
+			pp, err := snap.Prepare(ctx, sqlText)
+			if err != nil {
+				t.Fatalf("Prepare(%q): %v", sqlText, err)
+			}
+			if pp.fts != nil {
+				t.Fatalf("expected planDistributedFTS to decline %q, got %+v", sqlText, pp.fts)
+			}
+		}
+
+		// With a shard whose DocCount is 0, OR must NOT use the DocCount>0
+		// fast-skip path: ValidateRoute declines with ErrDistributedPlanUnsupported
+		// and execution fails closed through coordinator fallback instead of
+		// returning partial rows.
+		perShard := [][]ftsTestDoc{
+			nil,
+			{{id: "d1", cat: "physics", body: "quantum lattice"}},
+		}
+		orCluster := newFTSTestCluster(t, 2, nil, perShard)
+		orSnap := orCluster.exec.catalog.Current()
+		orSQL := `SELECT id, SCORE() FROM docs WHERE body ==> 'quantum' OR cat = 'systems' ORDER BY SCORE() DESC, id ASC LIMIT 10`
+		pp, err := orSnap.Prepare(ctx, orSQL)
+		if err != nil {
+			t.Fatalf("Prepare disjunctive FTS query: %v", err)
+		}
+		if pp.fts != nil {
+			t.Fatalf("expected planDistributedFTS to decline %q, got %+v", orSQL, pp.fts)
+		}
+		bound, err := pp.Bind(nil)
+		if err != nil {
+			t.Fatalf("Bind disjunctive FTS query: %v", err)
+		}
+		route := distribution.Route{Targets: make([]distribution.Target, len(orCluster.shards))}
+		if err := bound.ValidateRoute(route); !errors.Is(err, ErrDistributedPlanUnsupported) {
+			t.Fatalf("ValidateRoute disjunctive FTS query err = %v, want ErrDistributedPlanUnsupported", err)
+		}
+		if res, err := orCluster.exec.Query(ctx, Query{SQL: orSQL}); err == nil {
+			t.Fatalf("expected disjunctive FTS query to fail closed instead of skipping empty shard, got %d rows", res.Rows.Len())
+		}
+	})
 
 	t.Run("DistinctOnDeclinedByPlanner", func(t *testing.T) {
 		snap := cluster.exec.catalog.Current()

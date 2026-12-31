@@ -740,7 +740,7 @@ func TestWideColumnarMultiBlockVTT1SealExpireAndCompressedQueries(t *testing.T) 
 	var wantNeedle, wantJoinInner, wantBuckets int
 	bucketWidth := int64(600_000)
 	refBuckets := make(map[int64]uint64)
-	var wideBuilder storeio.ColumnarWideLeafBuilder
+	var wideScratch durable.WideBlockScratch
 	nw := columnbatch.NullWords(wideBlockRows)
 	for blkIdx := 0; blkIdx < 3; blkIdx++ {
 		rows := wideBlockRows
@@ -793,9 +793,9 @@ func TestWideColumnarMultiBlockVTT1SealExpireAndCompressedQueries(t *testing.T) 
 			}
 			refBuckets[ts/bucketWidth]++
 		}
-		prepared, err := durable.PrepareColumnarWideBlock(keys, wb, []int{3, 4, 1}, []int{3, 5}, uint64(blkIdx*wideBlockRows+1), &wideBuilder)
-		if err != nil {
-			t.Fatalf("PrepareColumnarWideBlock(%d): %v", blkIdx, err)
+		var prepared durable.PreparedWideBlock
+		if err := prepared.Prepare(keys, wb, []int{3, 4, 1}, []int{3, 5}, uint64(blkIdx*wideBlockRows+1), &wideScratch); err != nil {
+			t.Fatalf("PreparedWideBlock.Prepare(%d): %v", blkIdx, err)
 		}
 		f, err := os.OpenFile(filepath.Join(dir, fmt.Sprintf("logs_p%d.vjc", blkIdx)), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 		if err != nil {

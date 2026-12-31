@@ -16,6 +16,7 @@ import (
 	"github.com/thesyncim/vibedb-cluster/clusterdriver"
 	"github.com/thesyncim/vibedb-cluster/internal/distributedtxn"
 	sqlast "github.com/thesyncim/vibedb-ext/sql"
+	"github.com/thesyncim/vibedb/query"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibekit/bytemap"
 	"github.com/thesyncim/vibetin/tin"
@@ -1692,5 +1693,65 @@ func TestFTSIndexCacheLargeBytemapAndEviction(t *testing.T) {
 	}
 	if c.tableGeneration("tbl_05") <= c.tableGeneration("tbl_06") {
 		t.Fatal("expected tbl_05 generation > tbl_06 generation")
+	}
+}
+
+func TestScoreLocalFTSTieOrdering(t *testing.T) {
+	// Rows 1, 2, 3 have identical text (and thus identical BM25 score) while
+	// row 0 has a lower score. With wantK=2, a tie crosses rank wantK:
+	// scoreLocalFTS must NOT early-return an arbitrary pair from tin top-K; it
+	// must fall through so all tied rows receive scores for stable DESC sort.
+	texts := []string{
+		"quantum filler extra unrelated words here",
+		"quantum",
+		"quantum",
+		"quantum",
+	}
+	cells := make([]query.Cell, len(texts))
+	for i, txt := range texts {
+		cells[i] = query.QuotedStringCell([]byte(strconv.Quote(txt)))
+	}
+
+	ss := refShardStats(t, texts, "quantum", 0)
+	var gs tin.GlobalStats
+	tin.MergeGlobalStats([]tin.ShardStats{ss}, &gs)
+
+	var sc ftsConnScratch
+	sc.gs = gs
+	scores := make([]float64, len(texts))
+	order, err := sc.scoreLocalFTS("quantum", cells, scores, 2)
+	if err != nil {
+		t.Fatalf("scoreLocalFTS tie across wantK: %v", err)
+	}
+	if order != nil {
+		t.Fatalf("expected nil order on tie crossing wantK, got %v", order)
+	}
+	for i := 1; i < len(scores); i++ {
+		if scores[i] <= 0 || scores[i] != scores[1] {
+			t.Fatalf("tied row %d score = %.17g, want %.17g (> 0)", i, scores[i], scores[1])
+		}
+	}
+
+	// Verify strict cutoff (no tie across wantK) still early-returns exact
+	// stable order: row 1 and row 2 tie above row 0 and row 3.
+	strictTexts := []string{
+		"quantum filler extra unrelated words here",
+		"quantum",
+		"quantum",
+		"quantum filler extra unrelated words here",
+	}
+	strictCells := make([]query.Cell, len(strictTexts))
+	for i, txt := range strictTexts {
+		strictCells[i] = query.QuotedStringCell([]byte(strconv.Quote(txt)))
+	}
+	ssStrict := refShardStats(t, strictTexts, "quantum", 0)
+	tin.MergeGlobalStats([]tin.ShardStats{ssStrict}, &sc.gs)
+	clear(scores)
+	order, err = sc.scoreLocalFTS("quantum", strictCells, scores, 2)
+	if err != nil {
+		t.Fatalf("scoreLocalFTS strict cutoff: %v", err)
+	}
+	if len(order) != 2 || order[0] != 1 || order[1] != 2 {
+		t.Fatalf("strict cutoff order = %v, want [1 2]", order)
 	}
 }
