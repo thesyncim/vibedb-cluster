@@ -79,6 +79,7 @@ const (
 	commandWireRetainedPrune        = uint8(11)
 	commandWireSplitCaptureActivate = uint8(12)
 	commandWireSplitCaptureRetire   = uint8(13)
+	commandWireColumnarVCSD         = uint8(14)
 	sessionLeaseBodyBytes           = 16
 	transactionLengthBytes          = 4
 )
@@ -271,6 +272,9 @@ const (
 	// every replica at the same applied index. It is topology-only and carries
 	// one fixed splitcapture.Retire body naming the activation.
 	CommandSplitCaptureRetire CommandKind = 13
+	// CommandColumnarVCSD replicates a single pre-encoded, CRC32C-verified VCSD
+	// columnar stripe together with its strictly-sorted front-coded key block.
+	CommandColumnarVCSD CommandKind = 14
 )
 
 // MutationKind selects one logical relation mutation.
@@ -540,6 +544,7 @@ var commandKindToWire = [...]uint8{
 	CommandRetainedPrune:        commandWireRetainedPrune,
 	CommandSplitCaptureActivate: commandWireSplitCaptureActivate,
 	CommandSplitCaptureRetire:   commandWireSplitCaptureRetire,
+	CommandColumnarVCSD:         commandWireColumnarVCSD,
 }
 
 func commandWireKind(kind CommandKind) uint8 {

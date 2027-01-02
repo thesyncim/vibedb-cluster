@@ -115,10 +115,20 @@ func writeCommandHeader(frame []byte, command Command, total int, flags uint16) 
 	appendU32(frame, 16, uint32(total))
 	appendU32(frame, 20, uint32(total-commandHeaderBytes-envelopeChecksumBytes))
 	mutationCount := commandMutationCount(command)
+	relationCount := len(command.Batches)
+	var inlineRelation RelationID
+	if command.Kind == CommandColumnarVCSD {
+		rel, rows := columnarVCSDHeaderMeta(command.ColumnarVCSD)
+		mutationCount = int(rows)
+		relationCount = 1
+		inlineRelation = rel
+	} else if relationCount == 1 {
+		inlineRelation = command.Batches[0].Relation
+	}
 	appendU32(frame, 24, uint32(mutationCount))
-	appendU16(frame, 28, uint16(len(command.Batches)))
-	if len(command.Batches) == 1 {
-		appendU16(frame, 30, uint16(command.Batches[0].Relation))
+	appendU16(frame, 28, uint16(relationCount))
+	if relationCount == 1 {
+		appendU16(frame, 30, uint16(inlineRelation))
 	}
 	copy(frame[32:48], command.ClusterID[:])
 	copy(frame[48:64], command.ClusterIncarnation[:])
@@ -193,6 +203,9 @@ func AppendCommand(dst []byte, command Command) ([]byte, error) {
 	}
 	if command.Kind == CommandSplitCaptureRetire {
 		cursor += copy(frame[cursor:], command.SplitCaptureRetire)
+	}
+	if command.Kind == CommandColumnarVCSD {
+		cursor += copy(frame[cursor:], command.ColumnarVCSD)
 	}
 	cursor += appendRelationBatches(frame[cursor:], command.Batches)
 	if cursor != total-envelopeChecksumBytes {
@@ -279,6 +292,7 @@ func commandOverlapsAppendRegion(dst []byte, total int, command Command) bool {
 		byteSlicesOverlap(region, command.ExecutionPin) ||
 		byteSlicesOverlap(region, command.SplitCaptureActivation) ||
 		byteSlicesOverlap(region, command.SplitCaptureRetire) ||
+		byteSlicesOverlap(region, command.ColumnarVCSD) ||
 		typedSliceOverlapsBytes(region, command.Batches) {
 		return true
 	}
@@ -408,6 +422,8 @@ func measureValidatedCommand(command Command, transactionBytes int) (int, error)
 		payloadBytes = uint64(len(command.SplitCaptureActivation))
 	case CommandSplitCaptureRetire:
 		payloadBytes = uint64(len(command.SplitCaptureRetire))
+	case CommandColumnarVCSD:
+		payloadBytes = uint64(len(command.ColumnarVCSD))
 	}
 	if payloadBytes != 0 {
 		var ok bool
