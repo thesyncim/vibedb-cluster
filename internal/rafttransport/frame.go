@@ -53,6 +53,10 @@ const (
 	// frameFlagQuiescence marks an ordinary heartbeat or heartbeat-response
 	// frame whose header carries a quiescence marker.
 	frameFlagQuiescence byte = 1
+	// frameFlagLZ4 marks an ordinary Raft frame whose wire payload is a
+	// 4-byte big-endian uncompressed length followed by a raw LZ4 block. It is
+	// set only when compression strictly shrinks the wire payload.
+	frameFlagLZ4 byte = 2
 )
 
 const frameMagicU32 uint32 = 'V'<<24 | 'D'<<16 | 'R'<<8 | 'F'
@@ -122,6 +126,9 @@ func (registry *StaticRegistry) EncodeOutbound(
 	encoded, err := registry.appendOutbound(dst, outbound, plan)
 	if err != nil {
 		return encoded, NodeID{}, err
+	}
+	if plan.kind == frameKindOrdinary && plan.flags == 0 && plan.payloadSize >= frameLZ4MinPayloadBytes {
+		encoded = registry.tryCompressEncodedFrame(encoded, len(encoded)-plan.frameSize)
 	}
 	return encoded, plan.destination, nil
 }
@@ -409,7 +416,7 @@ func validateQuiescenceMarker(marker raftmember.QuiescenceMarker, message *pb.Me
 // authenticated node comes from PeerTLS. This method neither performs TLS nor
 // derives identity from frame bytes.
 func (registry *StaticRegistry) DecodeInbound(authenticated PeerIdentity, frame []byte) (Inbound, error) {
-	return registry.decodeInbound(authenticated, frame, nil, nil)
+	return registry.decodeInboundWithScratch(authenticated, frame, nil, nil, nil)
 }
 
 // DecodeInboundInto admits and decodes one complete canonical frame into slab
@@ -420,13 +427,21 @@ func (registry *StaticRegistry) DecodeInboundInto(
 	frame []byte,
 	slab *InboundDecodeSlab,
 ) (Inbound, error) {
-	return registry.decodeInbound(authenticated, frame, slab, nil)
+	return registry.decodeInboundWithScratch(authenticated, frame, slab, nil, nil)
 }
 
 func (registry *StaticRegistry) decodeInbound(
 	authenticated PeerIdentity,
 	frame []byte,
 	slab *InboundDecodeSlab, pool *heartbeatPool,
+) (Inbound, error) {
+	return registry.decodeInboundWithScratch(authenticated, frame, slab, pool, nil)
+}
+
+func (registry *StaticRegistry) decodeInboundWithScratch(
+	authenticated PeerIdentity,
+	frame []byte,
+	slab *InboundDecodeSlab, pool *heartbeatPool, lz4Scratch *[]byte,
 ) (Inbound, error) {
 	if registry == nil || !validPeerIdentity(authenticated) ||
 		authenticated.TrustDomain != registry.trustDomain {
@@ -465,8 +480,35 @@ func (registry *StaticRegistry) decodeInbound(
 		return inbound, err
 	}
 
+	var lz4Compressed bool
+	if header.flags == frameFlagLZ4 {
+		lz4Compressed = true
+		var dst []byte
+		if slab != nil {
+			dst = slab.lz4Scratch
+		} else if lz4Scratch != nil {
+			dst = *lz4Scratch
+		}
+		decompressed, nextScratch, decErr := decompressLZ4Payload(payload, dst)
+		if slab != nil {
+			slab.lz4Scratch = nextScratch
+		} else if lz4Scratch != nil {
+			*lz4Scratch = nextScratch
+		}
+		if decErr != nil {
+			if slab != nil && cap(slab.lz4Scratch) > maxRetainedSlabDataBytes {
+				slab.lz4Scratch = nil
+			}
+			return Inbound{}, decErr
+		}
+		payload = decompressed
+	}
+
 	var heartbeat *heartbeatSlot
 	message, err := decodeCanonicalOrdinaryMessage(payload, header.from, header.to, slab, pool, &heartbeat)
+	if lz4Compressed && slab != nil && cap(slab.lz4Scratch) > maxRetainedSlabDataBytes {
+		slab.lz4Scratch = nil
+	}
 	if err != nil {
 		return Inbound{}, err
 	}
@@ -582,7 +624,7 @@ func parseFrame(frame []byte) (frameHeader, []byte, error) {
 	if binary.BigEndian.Uint32(frame[0:4]) != frameMagicU32 ||
 		binary.BigEndian.Uint16(frame[4:6]) != frameCodecFormat ||
 		(frame[6] != frameKindOrdinary && frame[6] != frameKindAuthority && frame[6] != frameKindPing) ||
-		(frame[7] != 0 && !(frame[6] == frameKindOrdinary && frame[7] == frameFlagQuiescence)) {
+		(frame[7] != 0 && !(frame[6] == frameKindOrdinary && (frame[7] == frameFlagQuiescence || frame[7] == frameFlagLZ4))) {
 		return frameHeader{}, nil, fmt.Errorf("%w: magic, format, kind, or flags", ErrUnsupportedFrame)
 	}
 	if frame[6] == frameKindPing {
@@ -629,7 +671,13 @@ func parseFrame(frame []byte) (frameHeader, []byte, error) {
 	if len(frame)-headerBytes != int(header.payloadSize) {
 		return frameHeader{}, nil, fmt.Errorf("%w: payload length mismatch", ErrInvalidFrame)
 	}
-	return header, frame[headerBytes:], nil
+	payload := frame[headerBytes:]
+	if header.flags == frameFlagLZ4 {
+		if _, _, err := parseLZ4Payload(payload); err != nil {
+			return frameHeader{}, nil, err
+		}
+	}
+	return header, payload, nil
 }
 
 // parsePingFrame admits one exact node-pair ping: a zero group, zero members

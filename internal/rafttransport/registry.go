@@ -19,6 +19,7 @@ import (
 	"github.com/thesyncim/vibedb-cluster/internal/membershipgrant"
 	"github.com/thesyncim/vibedb-cluster/internal/raftmember"
 	"github.com/thesyncim/vibedb-cluster/internal/raftmodel"
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // AbsoluteMaxGroups is the process-wide hard ceiling for retained Raft groups.
@@ -301,6 +302,7 @@ type StaticRegistry struct {
 	dynamic           atomic.Pointer[dynamicEnrollment]
 	// retiredHooks run, under dynamicMu, after a physical peer is retired.
 	retiredHooks []func(NodeID)
+	lz4Encoders  memlife.Pool[frameLZ4Encoder]
 }
 
 // OnPeerRetired registers hook to run once each time a physical peer is
@@ -386,8 +388,9 @@ func NewStaticRegistry(local NodeID, members []Member, limits Limits) (*StaticRe
 	}
 
 	registry := &StaticRegistry{
-		local:  local,
-		limits: limits,
+		local:       local,
+		limits:      limits,
+		lz4Encoders: memlife.NewPool(nil, resetFrameLZ4Encoder),
 	}
 	registry.nodes.initCap(len(members))
 	registry.members.initCap(len(members))
@@ -637,6 +640,7 @@ func newEmptyRegistry(
 	registry := &StaticRegistry{
 		local: local, trustDomain: domain, limits: limits,
 		directoryRevision: 1,
+		lz4Encoders:       memlife.NewPool(nil, resetFrameLZ4Encoder),
 	}
 	registry.physical.set(local, normalizedLocal, nodeIDKeyHash)
 	registry.peerDigest = physicalPeerDigest(registry.physical)

@@ -115,7 +115,7 @@ func TestQuiescenceMarkerFrameRejectsMismatches(t *testing.T) {
 	damage("zero epoch", func(frame []byte) { binary.BigEndian.PutUint64(frame[132:140], 0) })
 	damage("leader differs from sender", func(frame []byte) { binary.BigEndian.PutUint64(frame[116:124], to) })
 	damage("term differs", func(frame []byte) { binary.BigEndian.PutUint64(frame[100:108], 6) })
-	damage("unknown flag", func(frame []byte) { frame[7] = 2 })
+	damage("unknown flag", func(frame []byte) { frame[7] = 4 })
 	damage("flag without marker", func(frame []byte) {
 		frame[7] = 0
 	})

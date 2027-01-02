@@ -82,6 +82,7 @@ type InboundDecodeSlab struct {
 	entryPtrs       []*pb.Entry
 	entryData       []byte
 	contextOverflow []byte
+	lz4Scratch      []byte
 }
 
 // Reset scrubs pointer references and releases oversized backing buffers above
@@ -110,6 +111,11 @@ func (slab *InboundDecodeSlab) Reset() {
 		slab.contextOverflow = nil
 	} else {
 		slab.contextOverflow = slab.contextOverflow[:0]
+	}
+	if cap(slab.lz4Scratch) > maxRetainedSlabDataBytes {
+		slab.lz4Scratch = nil
+	} else {
+		slab.lz4Scratch = slab.lz4Scratch[:0]
 	}
 }
 

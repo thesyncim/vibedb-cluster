@@ -298,6 +298,8 @@ func (receiver *OrdinaryReceiver) Serve(
 	defer receiver.readers.Put(reader)
 
 	var header [StreamRecordHeaderBytes]byte
+	// Worker-owned decompression scratch reused across frames on this stream.
+	var lz4Scratch []byte
 	// The first frame of every stream is the sender's hello: a ping carrying
 	// its boot incarnation.
 	hello := true
@@ -356,7 +358,10 @@ func (receiver *OrdinaryReceiver) Serve(
 			if err := receiver.verifyLiveBinding(connection); err != nil {
 				return err
 			}
-			inbound, decodeErr = receiver.registry.decodeInbound(identity, frame, nil, receiver.heartbeats)
+			inbound, decodeErr = receiver.registry.decodeInboundWithScratch(identity, frame, nil, receiver.heartbeats, &lz4Scratch)
+			if cap(lz4Scratch) > receiver.frames.retain {
+				lz4Scratch = nil
+			}
 			if _, discardErr := reader.Discard(frameLen); discardErr != nil {
 				if contextErr := context.Cause(ctx); contextErr != nil {
 					return contextErr
@@ -389,7 +394,10 @@ func (receiver *OrdinaryReceiver) Serve(
 				receiver.frames.put(ownedFrame)
 				return err
 			}
-			inbound, decodeErr = receiver.registry.decodeInbound(identity, frame, nil, receiver.heartbeats)
+			inbound, decodeErr = receiver.registry.decodeInboundWithScratch(identity, frame, nil, receiver.heartbeats, &lz4Scratch)
+			if cap(lz4Scratch) > receiver.frames.retain {
+				lz4Scratch = nil
+			}
 			receiver.frames.put(ownedFrame)
 		}
 		if errors.Is(decodeErr, ErrRetiredSourceResponse) {
