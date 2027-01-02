@@ -2,6 +2,7 @@ package exchange
 
 import (
 	"math"
+	"math/bits"
 	"slices"
 
 	"github.com/thesyncim/vibedb-cluster/internal/colwire"
@@ -27,8 +28,17 @@ const (
 	xcbColStructural uint8 = 3
 	xcbColBool       uint8 = 4
 	xcbColNull       uint8 = 5
+	xcbColTemplate   uint8 = 6 // VTP1 page (templatepage); nulls embedded in VTP1
+	xcbColUUID       uint8 = 7 // binary 16-byte UUIDs with lower/upper/mixed case mask
 	xcbColKindMask   uint8 = 0x7f
 	xcbColHasNullBit uint8 = 0x80
+
+	xcb2TemplateMinRows       = 8
+	xcbUUIDFlagAllLower uint8 = 0
+	xcbUUIDFlagAllUpper uint8 = 1
+	xcbUUIDFlagMixed    uint8 = 2
+	xcbUUIDRawBytes           = 16
+	xcbUUIDTextLen            = 36
 )
 
 const maxPooledCSB2Bytes = 1 << 20
@@ -58,16 +68,26 @@ func xcbColType(kind uint8) colwire.StreamColType {
 
 func isCSB2SideOnlyKind(kind uint8) bool {
 	base := kind & xcbColKindMask
-	return base == xcbColBool || base == xcbColNull
+	return base == xcbColBool || base == xcbColNull || base == xcbColTemplate || base == xcbColUUID
+}
+
+func xcb2HasSideBytes(kinds []uint8) bool {
+	for _, k := range kinds {
+		base := k & xcbColKindMask
+		if base == xcbColBool || base == xcbColTemplate || base == xcbColUUID || k&xcbColHasNullBit != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func fillCSB2Spec(dst []colwire.StreamColSpec, kinds []uint8) []colwire.StreamColSpec {
 	dst = dst[:0]
 	for _, k := range kinds {
-		base := k & xcbColKindMask
-		if base == xcbColBool || base == xcbColNull {
+		if isCSB2SideOnlyKind(k) {
 			continue
 		}
+		base := k & xcbColKindMask
 		s := colwire.StreamColSpec{Type: xcbColType(base)}
 		if base == xcbColDict {
 			s.MaxDictEntries = colwire.DefaultStreamDictMaxEntries
@@ -139,35 +159,47 @@ func classifyCSB2Cell(c *query.Cell) (uint8, bool) {
 	return 0, false
 }
 
-// looksStructural reports whether s matches a shape handled by CSB2's CSW1
-// structural codecs (UUID, UTC timestamp, or IPv4).
-func looksStructural(s []byte) bool {
-	n := len(s)
-	// UUID: 8-4-4-4-12
-	if n == 36 && s[8] == '-' && s[13] == '-' && s[18] == '-' && s[23] == '-' {
-		return true
-	}
-	// UTC timestamp: YYYY-MM-DDTHH:MM:SS...Z
-	if n >= 20 && s[4] == '-' && s[7] == '-' && s[10] == 'T' && s[13] == ':' && s[16] == ':' && s[n-1] == 'Z' {
-		return true
-	}
-	// IPv4: 7..15 bytes, digits and 3 dots
-	if n >= 7 && n <= 15 {
-		dots := 0
-		ok := true
-		for _, b := range s {
-			if b == '.' {
-				dots++
-			} else if b < '0' || b > '9' {
-				ok = false
-				break
-			}
-		}
-		if ok && dots == 3 {
+// looksUUIDShape reports whether s matches the canonical 8-4-4-4-12 UUID layout.
+func looksUUIDShape(s []byte) bool {
+	return len(s) == xcbUUIDTextLen && s[8] == '-' && s[13] == '-' && s[18] == '-' && s[23] == '-'
+}
+
+// uuidHasLowerHex reports whether s contains any lowercase ASCII hex letter.
+func uuidHasLowerHex(s []byte) bool {
+	for _, b := range s {
+		if b >= 'a' && b <= 'f' {
 			return true
 		}
 	}
 	return false
+}
+
+// looksPureTimestampOrIPv4 reports whether s matches a compact CSW1 binary
+// timestamp or IPv4 spelling (excluding general log lines that merely start
+// with a timestamp).
+func looksPureTimestampOrIPv4(s []byte) bool {
+	n := len(s)
+	if n >= 20 && n <= 35 && s[4] == '-' && s[7] == '-' && s[10] == 'T' && s[13] == ':' && s[16] == ':' && s[n-1] == 'Z' {
+		return true
+	}
+	if n >= 7 && n <= 15 {
+		dots := 0
+		for _, b := range s {
+			if b == '.' {
+				dots++
+			} else if b < '0' || b > '9' {
+				return false
+			}
+		}
+		return dots == 3
+	}
+	return false
+}
+
+// looksStructural reports whether s matches a shape handled by CSB2's CSW1
+// structural codecs (UUID, UTC timestamp, or IPv4).
+func looksStructural(s []byte) bool {
+	return looksUUIDShape(s) || looksPureTimestampOrIPv4(s)
 }
 
 func fnv1a64(b []byte) uint64 {
@@ -256,6 +288,22 @@ func bitmapGet(b []byte, i int) bool {
 
 func bitmapSet(b []byte, i int) {
 	b[i>>3] |= 1 << uint(i&7)
+}
+
+func bitmapTailZero(b []byte, n int) bool {
+	rem := n & 7
+	if rem == 0 || len(b) == 0 {
+		return true
+	}
+	return b[len(b)-1]&^byte((1<<uint(rem))-1) == 0
+}
+
+func popcountBitmap(b []byte) int {
+	total := 0
+	for _, v := range b {
+		total += bits.OnesCount8(v)
+	}
+	return total
 }
 
 func growZeroBitmap(b []byte, n int) []byte {
