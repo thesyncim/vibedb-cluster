@@ -8,6 +8,8 @@ import (
 	"strconv"
 
 	"github.com/pierrec/lz4/v4"
+	"github.com/thesyncim/vibecodec/structural"
+	"github.com/thesyncim/vibecodec/templatepage"
 
 	"github.com/thesyncim/vibedb-cluster/internal/colwire"
 	"github.com/thesyncim/vibedb/query"
@@ -15,6 +17,11 @@ import (
 	"github.com/thesyncim/vibekit/crc32c"
 	"github.com/thesyncim/vibemem/memlife"
 )
+
+type sideSpan struct {
+	off uint32
+	len uint32
+}
 
 func (e *csb2EncState) resetForPool() bool {
 	e.strRows = memlife.ResetSlice(e.strRows, maxPooledCSB2Bytes/24)
@@ -30,6 +37,14 @@ func (e *csb2EncState) resetForPool() bool {
 	}
 	e.rawBuf = memlife.ReuseBytes(e.rawBuf, maxPooledCSB2Bytes)
 	e.lz4Buf = memlife.ReuseBytes(e.lz4Buf, maxPooledCSB2Bytes)
+	e.sideArena = memlife.ReuseBytes(e.sideArena, maxPooledCSB2Bytes)
+	e.sideSpans = memlife.ReuseCap(e.sideSpans, int(MaxBlockColumns))
+	e.probeBuf = memlife.ReuseBytes(e.probeBuf, maxPooledCSB2Bytes)
+	e.tplBuf = memlife.ReuseBytes(e.tplBuf, maxPooledCSB2Bytes)
+	e.nullWords = memlife.ReuseCap(e.nullWords, 8192/64)
+	e.uuidBuf = memlife.ReuseBytes(e.uuidBuf, maxPooledCSB2Bytes)
+	e.uuidMask = memlife.ReuseBytes(e.uuidMask, 8192)
+	e.tplSc.Reset()
 	return cap(e.spec) <= int(MaxBlockColumns) && cap(e.stages) <= int(MaxBlockColumns)
 }
 
@@ -50,20 +65,36 @@ func (d *csb2DecState) resetForPool() bool {
 	}
 	d.u64 = memlife.ReuseCap(d.u64, 65536)
 	d.lz4Buf = memlife.ReuseBytes(d.lz4Buf, maxPooledCSB2Bytes)
+	d.tplRows = memlife.ResetSlice(d.tplRows, 65536)
+	d.tplScratch = memlife.ReuseBytes(d.tplScratch, maxPooledCSB2Bytes)
+	d.tplArena = memlife.ReuseBytes(d.tplArena, maxPooledCSB2Bytes)
+	d.tplOffs = memlife.ReuseCap(d.tplOffs, 65536)
+	d.tplLens = memlife.ReuseCap(d.tplLens, 65536)
 	return cap(d.spec) <= int(MaxBlockColumns) && cap(d.colBufs) <= int(MaxBlockColumns)
 }
 
 type csb2EncState struct {
-	spec    []colwire.StreamColSpec
-	need    []colwire.StreamColSpec
-	enc     *colwire.StreamBatchEncoder
-	kinds   []uint8
-	cols    []colwire.StreamColData
-	strRows [][]byte
-	stages  []csb2ColStage
-	rawBuf  []byte
-	lz4Buf  []byte
-	lz4Comp lz4.Compressor
+	spec       []colwire.StreamColSpec
+	need       []colwire.StreamColSpec
+	enc        *colwire.StreamBatchEncoder
+	kinds      []uint8
+	cols       []colwire.StreamColData
+	strRows    [][]byte
+	stages     []csb2ColStage
+	rawBuf     []byte
+	lz4Buf     []byte
+	lz4Comp    lz4.Compressor
+	sideArena  []byte
+	sideSpans  []sideSpan
+	probeDictE *colwire.StreamBatchEncoder
+	probeStrE  *colwire.StreamBatchEncoder
+	probeCols  [1]colwire.StreamColData
+	probeBuf   []byte
+	tplSc      templatepage.EncodeScratch
+	tplBuf     []byte
+	nullWords  []uint64
+	uuidBuf    []byte
+	uuidMask   []byte
 }
 
 func (e *csb2EncState) ensureEncoder(kinds []uint8) *colwire.StreamBatchEncoder {
@@ -83,7 +114,7 @@ func xcb2SideBytes(kinds []uint8, n int) int {
 	total := 0
 	for _, k := range kinds {
 		base := k & xcbColKindMask
-		if base == xcbColNull {
+		if base == xcbColNull || base == xcbColTemplate {
 			continue
 		}
 		if k&xcbColHasNullBit != 0 {
@@ -96,51 +127,179 @@ func xcb2SideBytes(kinds []uint8, n int) int {
 	return total
 }
 
+func fillNullWords(dst []uint64, nulls []byte, n int) []uint64 {
+	words := (n + 63) >> 6
+	dst = slices.Grow(dst[:0], words)[:words]
+	clear(dst)
+	for i, b := range nulls {
+		if b == 0 {
+			continue
+		}
+		dst[i>>3] |= uint64(b) << uint((i&7)*8)
+	}
+	return dst
+}
+
+// measureColwireCol encodes one string column via colwire's existing encoder
+// and returns its exact byte contribution inside a CSB2 frame (5-byte dir entry
+// + column payload).
+func (e *csb2EncState) measureColwireCol(kind uint8, rows [][]byte) (int, bool) {
+	var enc *colwire.StreamBatchEncoder
+	if kind == xcbColDict {
+		if e.probeDictE == nil {
+			e.probeDictE = colwire.NewStreamBatchEncoder([]colwire.StreamColSpec{
+				{Type: colwire.StreamColDict, MaxDictEntries: colwire.DefaultStreamDictMaxEntries},
+			})
+		} else {
+			e.probeDictE.Reset()
+		}
+		enc = e.probeDictE
+	} else {
+		if e.probeStrE == nil {
+			e.probeStrE = colwire.NewStreamBatchEncoder([]colwire.StreamColSpec{
+				{Type: colwire.StreamColStructural},
+			})
+		} else {
+			e.probeStrE.Reset()
+		}
+		enc = e.probeStrE
+	}
+	var err error
+	e.probeCols[0] = colwire.StreamColData{Strings: rows}
+	e.probeBuf, err = enc.EncodeBatchInto(e.probeBuf[:0], e.probeCols[:])
+	if err != nil || len(e.probeBuf) < 20 {
+		return 0, false
+	}
+	// Strip CSB2 frame header (16) and CRC32C trailer (4) to keep dir(5)+payload.
+	return len(e.probeBuf) - 20, true
+}
+
+// tryEncodeUUID encodes a canonical 36-byte UUID column into e.uuidBuf using
+// vibecodec/structural.ParseUUIDStrict (16 B/row + 1-byte case mode + optional
+// ceil(nonNull/8) uppercase bitmask). NULL rows are omitted from the raw array
+// and case mask. Returns (encoded, ok).
+func (e *csb2EncState) tryEncodeUUID(st *csb2ColStage, rows [][]byte, n int) ([]byte, bool) {
+	nonNull := n
+	if st.hasNull {
+		nonNull = n - popcountBitmap(st.nulls[:bitmapBytes(n)])
+	}
+	if nonNull <= 0 {
+		return nil, false
+	}
+	maskCap := bitmapBytes(nonNull)
+	e.uuidMask = slices.Grow(e.uuidMask[:0], maskCap)[:maskCap]
+	clear(e.uuidMask)
+
+	rawTotal := nonNull * xcbUUIDRawBytes
+	e.uuidBuf = slices.Grow(e.uuidBuf[:0], 1+maskCap+rawTotal)[:1+maskCap+rawTotal]
+	// Write raw 16-byte UUIDs starting after worst-case header (1 + maskCap);
+	// if mode != xcbUUIDFlagMixed we compact down by maskCap bytes at the end.
+	rawBase := 1 + maskCap
+	pos := rawBase
+	k := 0
+	anyLower := false
+	anyUpper := false
+	for i := range n {
+		if st.hasNull && bitmapGet(st.nulls, i) {
+			continue
+		}
+		upper, ok := structural.ParseUUIDStrict(e.uuidBuf[pos:pos+xcbUUIDRawBytes], rows[i])
+		if !ok {
+			return nil, false
+		}
+		if upper {
+			anyUpper = true
+			bitmapSet(e.uuidMask, k)
+		} else if !anyLower && uuidHasLowerHex(rows[i]) {
+			anyLower = true
+		}
+		pos += xcbUUIDRawBytes
+		k++
+	}
+	mode := xcbUUIDFlagAllLower
+	switch {
+	case anyLower && anyUpper:
+		mode = xcbUUIDFlagMixed
+	case anyUpper:
+		mode = xcbUUIDFlagAllUpper
+	}
+	e.uuidBuf[0] = mode
+	if mode == xcbUUIDFlagMixed {
+		copy(e.uuidBuf[1:1+maskCap], e.uuidMask)
+		return e.uuidBuf[:1+maskCap+rawTotal], true
+	}
+	copy(e.uuidBuf[1:1+rawTotal], e.uuidBuf[rawBase:rawBase+rawTotal])
+	return e.uuidBuf[:1+rawTotal], true
+}
+
+func firstNonNullString(st *csb2ColStage, rows [][]byte) ([]byte, bool) {
+	if !st.hasNull {
+		if len(rows) == 0 {
+			return nil, false
+		}
+		return rows[0], true
+	}
+	for i, r := range rows {
+		if !bitmapGet(st.nulls, i) {
+			return r, true
+		}
+	}
+	return nil, false
+}
+
 func (e *csb2EncState) encodeStages(dst []byte, stages []csb2ColStage, n int) ([]byte, bool) {
 	numCols := len(stages)
 	if numCols == 0 || numCols > int(MaxBlockColumns) || n < xcb2MinRows {
 		return dst, false
 	}
 	e.kinds = slices.Grow(e.kinds[:0], numCols)[:numCols]
+	e.sideSpans = slices.Grow(e.sideSpans[:0], numCols)[:numCols]
+	clear(e.sideSpans)
+	e.sideArena = e.sideArena[:0]
 	e.cols = e.cols[:0]
 
+	// Determine whether existing non-upgraded columns already require the XCB2
+	// body CRC32C trailer so EncUUID/EncTemplate size comparisons are exact.
+	hasSide := false
 	totalStrRows := 0
-	csbCols := 0
 	for c := range stages {
 		st := &stages[c]
 		k := st.kind
-		if k == xcbColStructural || k == xcbColDict {
-			k = pickStringColKindStaged(st)
+		if k == xcbColBool || (k != xcbColNull && st.hasNull) {
+			hasSide = true
 		}
-		if k != xcbColNull && st.hasNull {
-			k |= xcbColHasNullBit
-		}
-		e.kinds[c] = k
-		base := k & xcbColKindMask
-		if base == xcbColBool || base == xcbColNull {
-			continue
-		}
-		csbCols++
-		if base != xcbColInt64 {
+		if k == xcbColDecimal || k == xcbColStructural || k == xcbColDict {
 			totalStrRows += n
 		}
 	}
 
-	e.cols = slices.Grow(e.cols[:0], csbCols)[:csbCols]
 	e.strRows = slices.Grow(e.strRows[:0], totalStrRows)[:totalStrRows]
-	colIdx := 0
+	bm := bitmapBytes(n)
+	csbCols := 0
 	rowOff := 0
 	for c := range stages {
 		st := &stages[c]
-		base := e.kinds[c] & xcbColKindMask
-		if base == xcbColBool || base == xcbColNull {
+		k := st.kind
+		if k == xcbColNull {
+			e.kinds[c] = xcbColNull
 			continue
 		}
-		if base == xcbColInt64 {
-			e.cols[colIdx] = colwire.StreamColData{Ints: st.ints[:n]}
-			colIdx++
+		if k == xcbColBool {
+			if st.hasNull {
+				k |= xcbColHasNullBit
+			}
+			e.kinds[c] = k
 			continue
 		}
+		if k == xcbColInt64 {
+			if st.hasNull {
+				k |= xcbColHasNullBit
+			}
+			e.kinds[c] = k
+			csbCols++
+			continue
+		}
+
 		chunk := e.strRows[rowOff : rowOff+n]
 		rowOff += n
 		var start uint32
@@ -150,14 +309,152 @@ func (e *csb2EncState) encodeStages(dst []byte, stages []csb2ColStage, n int) ([
 			chunk[i] = b[start:end:end]
 			start = end
 		}
-		e.cols[colIdx] = colwire.StreamColData{Strings: chunk}
+
+		if k == xcbColDecimal {
+			if st.hasNull {
+				k |= xcbColHasNullBit
+			}
+			e.kinds[c] = k
+			csbCols++
+			continue
+		}
+
+		defaultKind := pickStringColKindStaged(st)
+		extraBodyCRC := 0
+		if !hasSide {
+			extraBodyCRC = xcb2CRCBytes
+		}
+
+		// Try binary 16-byte EncUUID when the column looks like canonical UUIDs.
+		first, hasNonNull := firstNonNullString(st, chunk)
+		chosen := false
+		if hasNonNull && looksUUIDShape(first) {
+			if uuidBytes, ok := e.tryEncodeUUID(st, chunk, n); ok {
+				// Check cardinality even though pickStringColKindStaged short-circuits
+				// UUIDs to xcbColStructural, so low-cardinality repeated UUID columns
+				// choose xcbColDict when smaller than 16 B/row binary UUIDs.
+				compareKind := defaultKind
+				if compareKind != xcbColDict {
+					sample := min(n, 128)
+					var seen stringKindSampler
+					for i := range sample {
+						if st.hasNull && bitmapGet(st.nulls, i) {
+							continue
+						}
+						seen.add(chunk[i])
+						if seen.distinct*2 > sample {
+							break
+						}
+					}
+					if seen.distinct > 0 && seen.distinct*2 <= sample {
+						compareKind = xcbColDict
+					}
+				}
+				win := false
+				if compareKind == xcbColDict {
+					if baseBytes, bok := e.measureColwireCol(xcbColDict, chunk); bok {
+						if len(uuidBytes)+extraBodyCRC < baseBytes {
+							win = true
+						} else {
+							defaultKind = xcbColDict
+						}
+					}
+				} else {
+					// Competing CSW1+UUID payload inside CSB2 costs:
+					// dir(5) + CSW1(12) + VS(8) + mode(1) + [ceil(n/8)] + n*16 + CSW1_CRC(4).
+					baseBytes := 30 + n*xcbUUIDRawBytes
+					if uuidBytes[0] == xcbUUIDFlagMixed {
+						baseBytes += bm
+					}
+					win = len(uuidBytes)+extraBodyCRC < baseBytes
+				}
+				if win {
+					off := uint32(len(e.sideArena))
+					e.sideArena = append(e.sideArena, uuidBytes...)
+					e.sideSpans[c] = sideSpan{off: off, len: uint32(len(uuidBytes))}
+					uk := xcbColUUID
+					if st.hasNull {
+						uk |= xcbColHasNullBit
+					}
+					e.kinds[c] = uk
+					hasSide = true
+					chosen = true
+				}
+			}
+		}
+
+		// Try structured EncTemplate (VTP1) when strictly smaller than existing encoding.
+		if !chosen && hasNonNull && n >= xcb2TemplateMinRows && n <= templatepage.MaxPageRows &&
+			!(defaultKind == xcbColStructural && looksPureTimestampOrIPv4(first)) &&
+			!(defaultKind == xcbColDict && len(b) < n*16) {
+			if baseBytes, bok := e.measureColwireCol(defaultKind, chunk); bok {
+				nullSaved := 0
+				var nullWords []uint64
+				if st.hasNull {
+					nullSaved = bm
+					e.nullWords = fillNullWords(e.nullWords, st.nulls[:bm], n)
+					nullWords = e.nullWords
+				}
+				// EncTemplate stores uint32(pageLen) + VTP1 bytes with nulls embedded in VTP1.
+				gate := baseBytes + nullSaved - 4 - extraBodyCRC
+				if gate > templatepage.HeaderSize {
+					tplOut, tplOK, tplErr := templatepage.EncodeIfSmallerWithScratch(e.tplBuf[:0], chunk, nullWords, gate, &e.tplSc)
+					if tplErr == nil && tplOK && len(tplOut) < gate {
+						e.tplBuf = tplOut
+						off := uint32(len(e.sideArena))
+						e.sideArena = append(e.sideArena, tplOut...)
+						e.sideSpans[c] = sideSpan{off: off, len: uint32(len(tplOut))}
+						e.kinds[c] = xcbColTemplate
+						hasSide = true
+						chosen = true
+					}
+				}
+			}
+		}
+
+		if !chosen {
+			if st.hasNull {
+				defaultKind |= xcbColHasNullBit
+			}
+			e.kinds[c] = defaultKind
+			csbCols++
+		}
+	}
+
+	e.cols = slices.Grow(e.cols[:0], csbCols)[:csbCols]
+	colIdx := 0
+	rowOff = 0
+	for c := range stages {
+		st := &stages[c]
+		origKind := st.kind
+		base := e.kinds[c] & xcbColKindMask
+		var chunk [][]byte
+		if origKind == xcbColDecimal || origKind == xcbColDict || origKind == xcbColStructural {
+			chunk = e.strRows[rowOff : rowOff+n]
+			rowOff += n
+		}
+		if isCSB2SideOnlyKind(base) {
+			continue
+		}
+		if base == xcbColInt64 {
+			e.cols[colIdx] = colwire.StreamColData{Ints: st.ints[:n]}
+		} else {
+			e.cols[colIdx] = colwire.StreamColData{Strings: chunk}
+		}
 		colIdx++
 	}
 
-	// Build raw payload: optional side bitmaps (nulls + bools) + optional CSB2 frame.
-	// If side-only (all bool/null columns), store rowCount(4) + side bitmaps.
-	bm := bitmapBytes(n)
+	// Build raw payload: optional side section + optional CSB2 frame.
+	// If side-only (no CSB2 columns), store rowCount(4) + side section.
 	sideLen := xcb2SideBytes(e.kinds, n)
+	for c, k := range e.kinds {
+		switch k & xcbColKindMask {
+		case xcbColUUID:
+			sideLen += int(e.sideSpans[c].len)
+		case xcbColTemplate:
+			sideLen += 4 + int(e.sideSpans[c].len)
+		}
+	}
 	rawBuf := e.rawBuf[:0]
 	if csbCols == 0 {
 		var rcBuf [4]byte
@@ -172,11 +469,21 @@ func (e *csb2EncState) encodeStages(dst []byte, stages []csb2ColStage, n int) ([
 			if base == xcbColNull {
 				continue
 			}
+			if base == xcbColTemplate {
+				sp := e.sideSpans[c]
+				rawBuf = binary.LittleEndian.AppendUint32(rawBuf, sp.len)
+				rawBuf = append(rawBuf, e.sideArena[sp.off:sp.off+sp.len]...)
+				continue
+			}
 			if k&xcbColHasNullBit != 0 {
 				rawBuf = append(rawBuf, st.nulls[:bm]...)
 			}
-			if base == xcbColBool {
+			switch base {
+			case xcbColBool:
 				rawBuf = append(rawBuf, st.bools[:bm]...)
+			case xcbColUUID:
+				sp := e.sideSpans[c]
+				rawBuf = append(rawBuf, e.sideArena[sp.off:sp.off+sp.len]...)
 			}
 		}
 	}
@@ -227,7 +534,7 @@ func (e *csb2EncState) encodeStages(dst []byte, stages []csb2ColStage, n int) ([
 		dst = append(dst, rawLenPrefix[:]...)
 	}
 	dst = append(dst, payload...)
-	if flags&xcb2FlagLZ4 != 0 || sideLen > 0 || csbCols == 0 {
+	if flags&xcb2FlagLZ4 != 0 || xcb2HasSideBytes(e.kinds) || csbCols == 0 {
 		dst = binary.LittleEndian.AppendUint32(dst, crc32c.Checksum(dst[bodyStart:]))
 	}
 	return dst, true
@@ -275,22 +582,19 @@ func parseXCB2Header(data []byte, wantCols int) (kinds []uint8, flags uint8, bod
 	}
 	kinds = data[xcb2HeaderFixed:hdrEnd]
 	csbCols := 0
-	hasSide := false
 	for _, k := range kinds {
 		base := k & xcbColKindMask
-		if base > xcbColNull {
+		if base > xcbColUUID {
 			return nil, 0, nil, ErrBlockData
 		}
-		if base == xcbColNull && k&xcbColHasNullBit != 0 {
+		if (base == xcbColNull || base == xcbColTemplate) && k&xcbColHasNullBit != 0 {
 			return nil, 0, nil, ErrBlockData
 		}
-		if base == xcbColBool || k&xcbColHasNullBit != 0 {
-			hasSide = true
-		}
-		if base != xcbColBool && base != xcbColNull {
+		if !isCSB2SideOnlyKind(base) {
 			csbCols++
 		}
 	}
+	hasSide := xcb2HasSideBytes(kinds)
 	minBody := 20
 	if flags&xcb2FlagLZ4 != 0 {
 		minBody = 4 + 1 + xcb2CRCBytes
@@ -320,6 +624,48 @@ type csb2DecState struct {
 	colBufs     [][]query.Cell
 	tmp         colwire.Rows
 	lz4Buf      []byte
+	tplPage     templatepage.Page
+	tplMeta     templatepage.Template
+	tplLits     [templatepage.MaxParts + 1][]byte
+	tplParts    [templatepage.MaxParts]templatepage.PartDesc
+	tplScratch  []byte
+	tplRows     [][]byte
+	tplArena    []byte
+	tplOffs     []uint32
+	tplLens     []int32
+}
+
+// checkTemplateDecodedBound rejects crafted VTP1 pages whose fixed literals
+// and fixed-width parts alone would expand beyond budget bytes.
+func checkTemplateDecodedBound(p *templatepage.Page, tpl *templatepage.Template, budget int) bool {
+	var total uint64
+	for t := range p.TemplateCount() {
+		if !p.TemplateInto(t, tpl) {
+			return false
+		}
+		var rowFixed uint64 = 2 // surrounding JSON quotes
+		for _, lit := range tpl.Literals {
+			rowFixed += uint64(len(lit))
+		}
+		for i := range tpl.NumParts {
+			pd := &tpl.Parts[i]
+			switch pd.Kind {
+			case templatepage.PartHex, templatepage.PartRaw, templatepage.PartUint:
+				if pd.Param > 0 {
+					rowFixed += uint64(pd.Param)
+				}
+			}
+		}
+		rows := uint64(tpl.RowCount)
+		if rows > 0 && rowFixed > uint64(budget)/rows {
+			return false
+		}
+		total += rows * rowFixed
+		if total > uint64(budget) {
+			return false
+		}
+	}
+	return true
 }
 
 func (d *csb2DecState) ensureScratch(columns, n int) {
@@ -485,19 +831,19 @@ func readXCB2WithState(st *csb2DecState, rows *colwire.Rows, batch *Batch, colum
 			csbCols++
 		}
 	}
-	sideLen := xcb2SideBytes(kinds, n)
-
+	hasSide := xcb2HasSideBytes(kinds)
 	rawPayload := body
-	if flags&xcb2FlagLZ4 != 0 || sideLen > 0 || csbCols == 0 {
+	if flags&xcb2FlagLZ4 != 0 || hasSide || csbCols == 0 {
 		bodyPayloadLen := len(body) - xcb2CRCBytes
 		if crc32c.Checksum(body[:bodyPayloadLen]) != binary.LittleEndian.Uint32(body[bodyPayloadLen:]) {
 			return ErrBlockData
 		}
 		rawPayload = body[:bodyPayloadLen]
 	}
+	minSideLen := xcb2SideBytes(kinds, n)
 	if flags&xcb2FlagLZ4 != 0 {
 		rawLenU := uint64(binary.LittleEndian.Uint32(rawPayload[:4]))
-		if rawLenU < uint64(sideLen) || rawLenU > uint64(maxDecodedBlock) {
+		if rawLenU < uint64(minSideLen) || rawLenU > uint64(maxDecodedBlock) {
 			return ErrBlockData
 		}
 		rawLen := int(rawLenU)
@@ -519,10 +865,127 @@ func readXCB2WithState(st *csb2DecState, rows *colwire.Rows, batch *Batch, colum
 		}
 		off = 4
 	}
-	if len(rawPayload)-off < sideLen {
-		return ErrBlockData
+	// Walk the side section once to determine its exact byte length and
+	// validate variable-length EncUUID and EncTemplate payloads before opening
+	// the trailing CSB2 frame.
+	bm := bitmapBytes(n)
+	side := rawPayload[off:]
+	sideLen := 0
+	st.tplArena = st.tplArena[:0]
+	st.tplOffs = st.tplOffs[:0]
+	st.tplLens = st.tplLens[:0]
+	st.tplMeta.Literals = st.tplLits[:]
+	st.tplMeta.Parts = st.tplParts[:]
+	preArenaBytes := 0
+	preLogicalBytes := 0
+	for _, k := range kinds {
+		base := k & xcbColKindMask
+		var nulls []byte
+		if k&xcbColHasNullBit != 0 {
+			if len(side)-sideLen < bm {
+				return ErrBlockData
+			}
+			nulls = side[sideLen : sideLen+bm]
+			if !bitmapTailZero(nulls, n) {
+				return ErrBlockData
+			}
+			sideLen += bm
+		}
+		switch base {
+		case xcbColBool:
+			if len(side)-sideLen < bm {
+				return ErrBlockData
+			}
+			if !bitmapTailZero(side[sideLen:sideLen+bm], n) {
+				return ErrBlockData
+			}
+			sideLen += bm
+		case xcbColUUID:
+			if sideLen >= len(side) {
+				return ErrBlockData
+			}
+			mode := side[sideLen]
+			sideLen++
+			if mode > xcbUUIDFlagMixed {
+				return ErrBlockData
+			}
+			nonNull := n
+			if nulls != nil {
+				nonNull = n - popcountBitmap(nulls)
+			}
+			if nonNull <= 0 {
+				return ErrBlockData
+			}
+			if mode == xcbUUIDFlagMixed {
+				maskLen := bitmapBytes(nonNull)
+				if len(side)-sideLen < maskLen {
+					return ErrBlockData
+				}
+				if !bitmapTailZero(side[sideLen:sideLen+maskLen], nonNull) {
+					return ErrBlockData
+				}
+				sideLen += maskLen
+			}
+			rawBytes := uint64(nonNull) * xcbUUIDRawBytes
+			if rawBytes > uint64(len(side)-sideLen) {
+				return ErrBlockData
+			}
+			sideLen += int(rawBytes)
+			entryTotal := nonNull * (xcbUUIDTextLen + 2)
+			preArenaBytes += entryTotal
+			preLogicalBytes += entryTotal
+			if preLogicalBytes > maxDecodedBlock {
+				return ErrBlockData
+			}
+		case xcbColTemplate:
+			if len(side)-sideLen < 4 {
+				return ErrBlockData
+			}
+			pageLen := binary.LittleEndian.Uint32(side[sideLen : sideLen+4])
+			sideLen += 4
+			if pageLen < templatepage.HeaderSize || uint64(pageLen) > uint64(len(side)-sideLen) || uint64(pageLen) > uint64(maxDecodedBlock) {
+				return ErrBlockData
+			}
+			pageBytes := side[sideLen : sideLen+int(pageLen)]
+			sideLen += int(pageLen)
+			if err := templatepage.OpenInto(&st.tplPage, pageBytes); err != nil {
+				return errors.Join(ErrBlockData, err)
+			}
+			if st.tplPage.RowCount() != n {
+				return ErrBlockData
+			}
+			if !checkTemplateDecodedBound(&st.tplPage, &st.tplMeta, maxDecodedBlock-preLogicalBytes) {
+				return ErrBlockData
+			}
+			var derr error
+			st.tplScratch, st.tplRows, derr = st.tplPage.DecodeAllInto(st.tplScratch[:0], st.tplRows[:0])
+			if derr != nil || len(st.tplRows) != n {
+				return ErrBlockData
+			}
+			st.tplOffs = slices.Grow(st.tplOffs, n)
+			st.tplLens = slices.Grow(st.tplLens, n)
+			for i, raw := range st.tplRows {
+				if st.tplPage.IsNull(i) {
+					st.tplOffs = append(st.tplOffs, 0)
+					st.tplLens = append(st.tplLens, -1)
+					continue
+				}
+				if !isValidCleanStringContent(raw) {
+					return ErrBlockData
+				}
+				entryBytes := len(raw) + 2
+				preArenaBytes += entryBytes
+				preLogicalBytes += entryBytes
+				if preLogicalBytes > maxDecodedBlock {
+					return ErrBlockData
+				}
+				st.tplOffs = append(st.tplOffs, uint32(len(st.tplArena)))
+				st.tplLens = append(st.tplLens, int32(len(raw)))
+				st.tplArena = append(st.tplArena, raw...)
+			}
+		}
 	}
-	side := rawPayload[off : off+sideLen]
+	side = side[:sideLen]
 	frame := rawPayload[off+sideLen:]
 
 	var dec *colwire.StreamBatchDecoder
@@ -541,7 +1004,7 @@ func readXCB2WithState(st *csb2DecState, rows *colwire.Rows, batch *Batch, colum
 		csbIdx := 0
 		for _, k := range kinds {
 			base := k & xcbColKindMask
-			if base == xcbColBool || base == xcbColNull {
+			if isCSB2SideOnlyKind(base) {
 				continue
 			}
 			enc, _ := st.view.Column(csbIdx)
@@ -624,11 +1087,10 @@ func readXCB2WithState(st *csb2DecState, rows *colwire.Rows, batch *Batch, colum
 
 	// Pre-compute total flat byte slab needed for non-null decimals and quoted strings.
 	// Dictionary columns deduplicate both validation and arena copies across unique IDs.
-	bm := bitmapBytes(n)
 	sideOff := 0
 	colIdx := 0
-	arenaBytes := 0
-	logicalBytes := 0
+	arenaBytes := preArenaBytes
+	logicalBytes := preLogicalBytes
 	for _, k := range kinds {
 		base := k & xcbColKindMask
 		var nulls []byte
@@ -636,11 +1098,27 @@ func readXCB2WithState(st *csb2DecState, rows *colwire.Rows, batch *Batch, colum
 			nulls = side[sideOff : sideOff+bm]
 			sideOff += bm
 		}
-		if base == xcbColBool {
+		switch base {
+		case xcbColBool:
 			sideOff += bm
 			continue
-		}
-		if base == xcbColNull {
+		case xcbColNull:
+			continue
+		case xcbColUUID:
+			mode := side[sideOff]
+			sideOff++
+			nonNull := n
+			if nulls != nil {
+				nonNull = n - popcountBitmap(nulls)
+			}
+			if mode == xcbUUIDFlagMixed {
+				sideOff += bitmapBytes(nonNull)
+			}
+			sideOff += nonNull * xcbUUIDRawBytes
+			continue
+		case xcbColTemplate:
+			pageLen := int(binary.LittleEndian.Uint32(side[sideOff : sideOff+4]))
+			sideOff += 4 + pageLen
 			continue
 		}
 		switch base {
@@ -727,6 +1205,7 @@ func readXCB2WithState(st *csb2DecState, rows *colwire.Rows, batch *Batch, colum
 	arenaPos := 0
 	sideOff = 0
 	colIdx = 0
+	tplCursor := 0
 	for c, k := range kinds {
 		base := k & xcbColKindMask
 		cells := st.colBufs[c][:n]
@@ -749,6 +1228,58 @@ func readXCB2WithState(st *csb2DecState, rows *colwire.Rows, batch *Batch, colum
 					continue
 				}
 				cells[i] = query.BoolCell(bitmapGet(bools, i))
+			}
+		case xcbColUUID:
+			mode := side[sideOff]
+			sideOff++
+			nonNull := n
+			if nulls != nil {
+				nonNull = n - popcountBitmap(nulls)
+			}
+			var mask []byte
+			if mode == xcbUUIDFlagMixed {
+				maskLen := bitmapBytes(nonNull)
+				mask = side[sideOff : sideOff+maskLen]
+				sideOff += maskLen
+			}
+			raw := side[sideOff : sideOff+nonNull*xcbUUIDRawBytes]
+			sideOff += nonNull * xcbUUIDRawBytes
+			uk := 0
+			for i := range n {
+				if nulls != nil && bitmapGet(nulls, i) {
+					cells[i] = query.NullCell()
+					continue
+				}
+				isUpper := mode == xcbUUIDFlagAllUpper || (mode == xcbUUIDFlagMixed && bitmapGet(mask, uk))
+				end := arenaPos + xcbUUIDTextLen + 2
+				dst := arena[arenaPos:end:end]
+				dst[0] = '"'
+				structural.FormatUUID(dst[1:1], raw[uk*xcbUUIDRawBytes:(uk+1)*xcbUUIDRawBytes], isUpper)
+				dst[xcbUUIDTextLen+1] = '"'
+				cells[i] = query.QuotedStringCell(dst)
+				arenaPos = end
+				uk++
+			}
+		case xcbColTemplate:
+			pageLen := int(binary.LittleEndian.Uint32(side[sideOff : sideOff+4]))
+			sideOff += 4 + pageLen
+			for i := range n {
+				l := st.tplLens[tplCursor]
+				if l < 0 {
+					cells[i] = query.NullCell()
+					tplCursor++
+					continue
+				}
+				off := st.tplOffs[tplCursor]
+				raw := st.tplArena[off : off+uint32(l)]
+				tplCursor++
+				end := arenaPos + int(l) + 2
+				dst := arena[arenaPos:end:end]
+				dst[0] = '"'
+				copy(dst[1:], raw)
+				dst[int(l)+1] = '"'
+				cells[i] = query.QuotedStringCell(dst)
+				arenaPos = end
 			}
 		case xcbColInt64:
 			vals := st.out.Cols[colIdx].Ints
