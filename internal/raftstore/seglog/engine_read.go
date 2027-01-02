@@ -113,6 +113,9 @@ func (lease ReadLease) Read(location EntryLocation, dst []byte) ([]byte, error) 
 		return nil, ErrBounds
 	}
 	result := dst[:location.Bytes]
+	if location.FrameOffset != 0 {
+		return readCompressedEntry(lease.state.reader.file, &lease.state.reader.lz4, location, result)
+	}
 	if _, err := lease.state.reader.file.ReadAt(result, int64(location.Offset)); err != nil {
 		return nil, err
 	}
@@ -199,16 +202,17 @@ func (e *Engine) pinActiveReaderLocked(segmentID uint64) *segmentReader {
 
 func (route routeEntry) toEntryLocation(segmentID, index uint64) EntryLocation {
 	return EntryLocation{
-		SegmentID:  segmentID,
-		Offset:     route.ExtentOffset,
-		Bytes:      route.ExtentBytes,
-		Index:      index,
-		Term:       route.Term,
-		Type:       pb.EntryType(route.Type),
-		DataOffset: route.DataOffset,
-		DataBytes:  route.DataBytes,
-		BatchID:    route.BatchID,
-		ExtentID:   route.ExtentID,
+		SegmentID:   segmentID,
+		Offset:      route.ExtentOffset,
+		Bytes:       route.ExtentBytes,
+		Index:       index,
+		Term:        route.Term,
+		Type:        pb.EntryType(route.Type),
+		DataOffset:  route.DataOffset,
+		DataBytes:   route.DataBytes,
+		BatchID:     route.BatchID,
+		ExtentID:    route.ExtentID,
+		FrameOffset: route.FrameOffset,
 	}
 }
 
@@ -445,7 +449,12 @@ func (e *Engine) ReadLocation(location EntryLocation, dst []byte) ([]byte, error
 		if ar := e.pinActiveReaderLocked(location.SegmentID); ar != nil {
 			e.metaMu.RUnlock()
 			result := dst[:location.Bytes]
-			_, err := ar.file.ReadAt(result, int64(location.Offset))
+			var err error
+			if location.FrameOffset != 0 {
+				result, err = readCompressedEntry(ar.file, &ar.lz4, location, result)
+			} else {
+				_, err = ar.file.ReadAt(result, int64(location.Offset))
+			}
 			e.releaseReaderLease(ar)
 			if err != nil {
 				return nil, err
@@ -453,7 +462,12 @@ func (e *Engine) ReadLocation(location EntryLocation, dst []byte) ([]byte, error
 			return result, nil
 		}
 		result := dst[:location.Bytes]
-		_, err := e.log.active.ReadAt(result, int64(location.Offset))
+		var err error
+		if location.FrameOffset != 0 {
+			result, err = readCompressedEntry(e.log.active, &e.lz4Decoder, location, result)
+		} else {
+			_, err = e.log.active.ReadAt(result, int64(location.Offset))
+		}
 		e.metaMu.RUnlock()
 		if err != nil {
 			return nil, err
@@ -468,7 +482,12 @@ func (e *Engine) ReadLocation(location EntryLocation, dst []byte) ([]byte, error
 		return nil, ErrBounds
 	}
 	result := dst[:location.Bytes]
-	_, err := reader.file.ReadAt(result, int64(location.Offset))
+	var err error
+	if location.FrameOffset != 0 {
+		result, err = readCompressedEntry(reader.file, &reader.lz4, location, result)
+	} else {
+		_, err = reader.file.ReadAt(result, int64(location.Offset))
+	}
 	e.releaseReaderLease(reader)
 	if err != nil {
 		return nil, err
@@ -803,6 +822,10 @@ func (e *Engine) LookupAndRead(group, index uint64, dst []byte) (location EntryL
 			return location, nil, term, compacted, ok, ErrBounds
 		}
 		result := dst[:location.Bytes]
+		if location.FrameOffset != 0 {
+			data, err = readCompressedEntry(reader.file, &reader.lz4, location, result)
+			return location, data, term, compacted, ok, err
+		}
 		if _, err = reader.file.ReadAt(result, int64(location.Offset)); err != nil {
 			return location, nil, term, compacted, ok, err
 		}

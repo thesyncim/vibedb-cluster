@@ -174,7 +174,7 @@ func (e *Engine) finishFrozenSeal(base metadataState, pending SegmentMeta, event
 			if !ok {
 				return ErrCorrupt
 			}
-			group.Entries = append(group.Entries, EntryLocation{SegmentID: pending.ID, Offset: event.Offset, Bytes: event.Bytes, Index: event.Index, Term: event.Term, Type: entryType, DataOffset: event.DataOffset, DataBytes: event.DataBytes, BatchID: WaveID(event.Reference), ExtentID: event.ReadyID})
+			group.Entries = append(group.Entries, EntryLocation{SegmentID: pending.ID, Offset: event.Offset, Bytes: event.Bytes, Index: event.Index, Term: event.Term, Type: entryType, DataOffset: event.DataOffset, DataBytes: event.DataBytes, BatchID: WaveID(event.Reference), ExtentID: event.ReadyID, FrameOffset: event.FrameOffset})
 		}
 	}
 	index, topBytes, err := builder.marshalEngineSealedIndex(pending.Bytes)

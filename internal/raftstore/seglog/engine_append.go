@@ -70,6 +70,7 @@ func (e *Engine) PersistWave(w Wave) error {
 		e.metaMu.Unlock()
 		return err
 	}
+	frame, recordKind := e.maybeCompressWaveFrame(frame)
 	entriesFit := e.ensureWaveEntryCapacity(w)
 	if !entriesFit || !e.waveFitsActiveWithGroups(w, len(frame), len(events), batchGroupsPtr) {
 		if e.log.activeOffset == segmentHeaderBytes {
@@ -120,7 +121,7 @@ func (e *Engine) PersistWave(w Wave) error {
 	activeHash := e.log.activeHash
 	writeAt := e.writeAt
 	syncData := e.syncData
-	sealWaveHeader(frame, sequence, w.ID)
+	sealWaveHeader(frame, recordKind, sequence, w.ID)
 	e.metaMu.Unlock()
 
 	n, err := writeAt(activeFile, frame, int64(offset))
@@ -158,7 +159,11 @@ func (e *Engine) PersistWave(w Wave) error {
 	e.log.records++
 	for i := range events {
 		if _, ok := typeForEventKind(events[i].Kind); ok {
-			events[i].Offset += offset
+			if recordKind == RecordWaveLZ4 {
+				events[i].FrameOffset = offset
+			} else {
+				events[i].Offset += offset
+			}
 		}
 	}
 	e.log.events = append(e.log.events, events...)
@@ -476,9 +481,9 @@ func (g *engineGroup) sealedTerm(index uint64) (uint64, bool, error) {
 	return 0, false, nil
 }
 
-func sealWaveHeader(frame []byte, sequence uint64, id WaveID) {
+func sealWaveHeader(frame []byte, kind uint16, sequence uint64, id WaveID) {
 	binary.LittleEndian.PutUint32(frame[0:4], uint32(len(frame)))
-	binary.LittleEndian.PutUint16(frame[4:6], RecordWave)
+	binary.LittleEndian.PutUint16(frame[4:6], kind)
 	binary.LittleEndian.PutUint16(frame[6:8], canonicalFormatMarker)
 	binary.LittleEndian.PutUint64(frame[8:16], sequence)
 	copy(frame[16:32], id[:])
@@ -598,7 +603,7 @@ func (e *Engine) applyEventWithGroup(event segmentEvent, g *engineGroup, segment
 		if !ok {
 			return ErrCorrupt
 		}
-		g.Entries = append(g.Entries, EntryLocation{SegmentID: segmentID, Offset: event.Offset, Bytes: event.Bytes, Index: event.Index, Term: event.Term, Type: entryType, DataOffset: event.DataOffset, DataBytes: event.DataBytes, BatchID: WaveID(event.Reference), ExtentID: event.ReadyID})
+		g.Entries = append(g.Entries, EntryLocation{SegmentID: segmentID, Offset: event.Offset, Bytes: event.Bytes, Index: event.Index, Term: event.Term, Type: entryType, DataOffset: event.DataOffset, DataBytes: event.DataBytes, BatchID: WaveID(event.Reference), ExtentID: event.ReadyID, FrameOffset: event.FrameOffset})
 		g.lastIndex, g.lastTerm = event.Index, event.Term
 	case eventPrefix:
 		if !prevalidated {

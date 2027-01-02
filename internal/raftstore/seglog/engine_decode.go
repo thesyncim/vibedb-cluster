@@ -13,15 +13,26 @@ import (
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
-func inspectWaveHeader(header []byte) (uint64, error) {
-	if len(header) != recordHeaderBytes || binary.LittleEndian.Uint16(header[4:6]) != RecordWave || binary.LittleEndian.Uint16(header[6:8]) != canonicalFormatMarker || binary.LittleEndian.Uint32(header[36:40]) != crc32.Checksum(header[:36], crcTable) {
-		return 0, ErrCorrupt
+func inspectWaveHeader(header []byte) (uint64, bool, error) {
+	if len(header) != recordHeaderBytes || binary.LittleEndian.Uint16(header[6:8]) != canonicalFormatMarker || binary.LittleEndian.Uint32(header[36:40]) != crc32.Checksum(header[:36], crcTable) {
+		return 0, false, ErrCorrupt
 	}
+	kind := binary.LittleEndian.Uint16(header[4:6])
 	total := uint64(binary.LittleEndian.Uint32(header[:4]))
-	if total < 72 || total > maxRecordBytes {
-		return 0, ErrCorrupt
+	switch kind {
+	case RecordWave:
+		if total < 72 || total > maxRecordBytes {
+			return 0, false, ErrCorrupt
+		}
+		return total, false, nil
+	case RecordWaveLZ4:
+		if total <= waveLZ4HeaderBytes || total > maxRecordBytes {
+			return 0, false, ErrCorrupt
+		}
+		return total, true, nil
+	default:
+		return 0, false, ErrCorrupt
 	}
-	return total, nil
 }
 
 func isAllZeroBytes(data []byte) bool {
@@ -103,12 +114,15 @@ func (e *Engine) isTornActiveTail(off, scanEnd uint64) bool {
 	if scanEnd <= off || scanEnd-off > maxTornActiveTailBytes {
 		return false
 	}
-	var marker [4]byte
-	binary.LittleEndian.PutUint16(marker[0:2], RecordWave)
-	binary.LittleEndian.PutUint16(marker[2:4], canonicalFormatMarker)
+	var markerRaw, markerLZ4 [4]byte
+	binary.LittleEndian.PutUint16(markerRaw[0:2], RecordWave)
+	binary.LittleEndian.PutUint16(markerRaw[2:4], canonicalFormatMarker)
+	binary.LittleEndian.PutUint16(markerLZ4[0:2], RecordWaveLZ4)
+	binary.LittleEndian.PutUint16(markerLZ4[2:4], canonicalFormatMarker)
 	const scanChunkBytes = 64 << 10
 	buf := make([]byte, scanChunkBytes)
 	candHeader := make([]byte, recordHeaderBytes)
+	var rawBuf []byte
 	pos := off + 5 // cand = pos - 4 >= off + 1
 	for pos < scanEnd {
 		toRead := min(uint64(len(buf)), scanEnd-pos)
@@ -119,20 +133,27 @@ func (e *Engine) isTornActiveTail(off, scanEnd uint64) bool {
 		window := buf[:n]
 		search := 0
 		for search < len(window) {
-			idx := bytes.Index(window[search:], marker[:])
+			idxRaw := bytes.Index(window[search:], markerRaw[:])
+			idxLZ4 := bytes.Index(window[search:], markerLZ4[:])
+			idx := idxRaw
+			if idx < 0 || (idxLZ4 >= 0 && idxLZ4 < idx) {
+				idx = idxLZ4
+			}
 			if idx < 0 {
 				break
 			}
 			cand := pos + uint64(search+idx) - 4
 			if cand > off && scanEnd-cand >= recordHeaderBytes {
 				if _, readErr := e.log.active.ReadAt(candHeader, int64(cand)); readErr == nil {
-					if total, hdrErr := inspectWaveHeader(candHeader); hdrErr == nil && total <= scanEnd-cand {
+					if total, _, hdrErr := inspectWaveHeader(candHeader); hdrErr == nil && total <= scanEnd-cand {
 						seq := binary.LittleEndian.Uint64(candHeader[8:16])
 						if seq > e.sequence {
 							candFrame := make([]byte, total)
 							copy(candFrame, candHeader)
 							if _, readErr := e.log.active.ReadAt(candFrame[recordHeaderBytes:], int64(cand+recordHeaderBytes)); readErr == nil {
-								if _, _, _, decErr := decodeWaveFrameForEngine(candFrame, seq, e); decErr == nil {
+								var decErr error
+								_, _, _, _, rawBuf, decErr = decodeWaveFrameWithBuf(candFrame, seq, e, rawBuf)
+								if decErr == nil {
 									return false
 								}
 							}
@@ -153,81 +174,93 @@ func (e *Engine) isTornActiveTail(off, scanEnd uint64) bool {
 	return true
 }
 
-func decodeWaveFrameForEngine(frame []byte, expectedSequence uint64, engine *Engine) (WaveID, [32]byte, []ReadyBatch, error) {
+func decodeWaveFrameForEngine(frame []byte, expectedSequence uint64, engine *Engine) (WaveID, [32]byte, []ReadyBatch, bool, error) {
+	id, digest, batches, compressed, _, err := decodeWaveFrameWithBuf(frame, expectedSequence, engine, nil)
+	return id, digest, batches, compressed, err
+}
+
+func decodeWaveFrameWithBuf(frame []byte, expectedSequence uint64, engine *Engine, rawBuf []byte) (WaveID, [32]byte, []ReadyBatch, bool, []byte, error) {
 	if len(frame) < 72 {
-		return WaveID{}, [32]byte{}, nil, ErrCorrupt
+		return WaveID{}, [32]byte{}, nil, false, rawBuf, ErrCorrupt
 	}
-	total, err := inspectWaveHeader(frame[:40])
+	total, compressed, err := inspectWaveHeader(frame[:40])
 	if err != nil || total != uint64(len(frame)) || binary.LittleEndian.Uint64(frame[8:16]) != expectedSequence || binary.LittleEndian.Uint32(frame[32:36]) != crc32.Checksum(frame[40:], crcTable) {
-		return WaveID{}, [32]byte{}, nil, ErrCorrupt
+		return WaveID{}, [32]byte{}, nil, false, rawBuf, ErrCorrupt
 	}
 	var id WaveID
 	copy(id[:], frame[16:32])
 	if id == (WaveID{}) {
-		return id, [32]byte{}, nil, ErrCorrupt
+		return id, [32]byte{}, nil, false, rawBuf, ErrCorrupt
+	}
+	payload := frame[72:]
+	if compressed {
+		payload, rawBuf, err = decompressWavePayload(frame, rawBuf)
+		if err != nil {
+			return id, [32]byte{}, nil, true, rawBuf, ErrCorrupt
+		}
 	}
 	var stored [32]byte
 	copy(stored[:], frame[40:72])
 	var digest [32]byte
 	if engine != nil {
-		digest = engine.waveDigest(frame[72:], expectedSequence, id)
+		digest = engine.waveDigest(payload, expectedSequence, id)
 	} else {
-		digest = sha256.Sum256(frame[72:])
+		digest = sha256.Sum256(payload)
 	}
 	if stored != digest {
-		return id, digest, nil, ErrCorrupt
+		return id, digest, nil, compressed, rawBuf, ErrCorrupt
 	}
-	cursor := canonicalCursor{data: frame[72:]}
+	cursor := canonicalCursor{data: payload}
 	count := cursor.uvarint()
 	if cursor.err != nil || count == 0 || count > uint64(len(cursor.data)-cursor.off)/3 {
-		return id, digest, nil, ErrCorrupt
+		return id, digest, nil, compressed, rawBuf, ErrCorrupt
 	}
 	batches := make([]ReadyBatch, 0, count)
 	previous := uint64(0)
 	for range count {
 		delta := cursor.uvarint()
 		if cursor.err != nil || delta == 0 || previous > ^uint64(0)-delta {
-			return id, digest, nil, ErrCorrupt
+			return id, digest, nil, compressed, rawBuf, ErrCorrupt
 		}
 		group := previous + delta
 		if group == engineWaveGroup {
-			return id, digest, nil, ErrCorrupt
+			return id, digest, nil, compressed, rawBuf, ErrCorrupt
 		}
 		flags := cursor.byte()
 		if cursor.err != nil || flags & ^byte(batchReplace|batchPrefix|batchCheckpoint|batchHard|batchTypes|batchIdentity|batchBlob|batchBegin) != 0 {
-			return id, digest, nil, ErrCorrupt
+			return id, digest, nil, compressed, rawBuf, ErrCorrupt
 		}
 		batch := ReadyBatch{GroupID: group, ReadySpan: 1}
 		if flags&batchIdentity != 0 {
 			batch.NodeIncarnation = cursor.uvarint()
 			batch.ReadyID = cursor.uvarint()
 			if cursor.err != nil || batch.NodeIncarnation == 0 {
-				return id, digest, nil, ErrCorrupt
+				return id, digest, nil, compressed, rawBuf, ErrCorrupt
 			}
 			if batch.ReadyID == 0 {
 				version := cursor.uvarint()
 				span := cursor.uvarint()
 				batch.ReadyID = cursor.uvarint()
 				if cursor.err != nil || version != readySpanVersion || span <= 1 || span > maxReadySpan || batch.ReadyID == 0 {
-					return id, digest, nil, ErrCorrupt
+					return id, digest, nil, compressed, rawBuf, ErrCorrupt
 				}
 				batch.ReadySpan = span
 			}
 			cursor.fixed(batch.ReadyDigest[:])
 			if cursor.err != nil || batch.ReadyDigest == ([16]byte{}) {
-				return id, digest, nil, ErrCorrupt
+				return id, digest, nil, compressed, rawBuf, ErrCorrupt
 			}
 		}
 		if flags&batchBegin != 0 {
 			batch.BeginIncarnation = cursor.uvarint()
 			if cursor.err != nil || batch.BeginIncarnation == 0 {
-				return id, digest, nil, ErrCorrupt
+				return id, digest, nil, compressed, rawBuf, ErrCorrupt
 			}
 		}
 		if flags&batchReplace != 0 {
 			batch.ReplaceFrom = cursor.uvarint()
 			if cursor.err != nil || batch.ReplaceFrom == 0 {
-				return id, digest, nil, ErrCorrupt
+				return id, digest, nil, compressed, rawBuf, ErrCorrupt
 			}
 		}
 		if flags&batchPrefix != 0 {
@@ -257,7 +290,7 @@ func decodeWaveFrameForEngine(frame []byte, expectedSequence uint64, engine *Eng
 			minimumEntryBytes++
 		}
 		if cursor.err != nil || entryCount > uint64(len(cursor.data)-cursor.off)/minimumEntryBytes {
-			return id, digest, nil, ErrCorrupt
+			return id, digest, nil, compressed, rawBuf, ErrCorrupt
 		}
 		batch.Entries = make([]Entry, 0, entryCount)
 		for range entryCount {
@@ -267,12 +300,12 @@ func decodeWaveFrameForEngine(frame []byte, expectedSequence uint64, engine *Eng
 			if flags&batchTypes != 0 {
 				entryType := cursor.uvarint()
 				if cursor.err != nil || entryType > uint64(pb.EntryConfChangeV2) {
-					return id, digest, nil, ErrCorrupt
+					return id, digest, nil, compressed, rawBuf, ErrCorrupt
 				}
 				entry.Type = pb.EntryType(entryType)
 			}
 			if cursor.err != nil || !validEntryType(entry.Type) {
-				return id, digest, nil, ErrCorrupt
+				return id, digest, nil, compressed, rawBuf, ErrCorrupt
 			}
 			if flags&batchBlob != 0 {
 				entry.ExtentID = cursor.uvarint()
@@ -282,17 +315,17 @@ func decodeWaveFrameForEngine(frame []byte, expectedSequence uint64, engine *Eng
 				entry.DataBytes = cursor.uvarint()
 				if cursor.err != nil || entry.ExtentBytes < 16 || entry.ExtentOffset > ^uint64(0)-entry.ExtentBytes ||
 					entry.DataOffset > ^uint64(0)-entry.DataBytes || entry.DataOffset+entry.DataBytes > entry.ExtentBytes-16 {
-					return id, digest, nil, ErrCorrupt
+					return id, digest, nil, compressed, rawBuf, ErrCorrupt
 				}
 			} else {
 				size := cursor.uvarint()
 				if cursor.err != nil || size > uint64(len(cursor.data)-cursor.off) {
-					return id, digest, nil, ErrCorrupt
+					return id, digest, nil, compressed, rawBuf, ErrCorrupt
 				}
 				entry.dataOffset = uint64(72 + cursor.off)
 				entry.Data = cursor.take(int(size))
 				if cursor.err != nil {
-					return id, digest, nil, ErrCorrupt
+					return id, digest, nil, compressed, rawBuf, ErrCorrupt
 				}
 			}
 			batch.Entries = append(batch.Entries, entry)
@@ -302,12 +335,12 @@ func decodeWaveFrameForEngine(frame []byte, expectedSequence uint64, engine *Eng
 	}
 	blobSize := cursor.uvarint()
 	if cursor.err != nil || blobSize > uint64(len(cursor.data)-cursor.off) {
-		return id, digest, nil, ErrCorrupt
+		return id, digest, nil, compressed, rawBuf, ErrCorrupt
 	}
 	blobOffset := uint64(72 + cursor.off)
 	cursor.take(int(blobSize))
 	if cursor.err != nil {
-		return id, digest, nil, ErrCorrupt
+		return id, digest, nil, compressed, rawBuf, ErrCorrupt
 	}
 	for i := range batches {
 		for j := range batches[i].Entries {
@@ -316,22 +349,22 @@ func decodeWaveFrameForEngine(frame []byte, expectedSequence uint64, engine *Eng
 				continue
 			}
 			if entry.ExtentOffset > blobSize || entry.ExtentBytes > blobSize-entry.ExtentOffset {
-				return id, digest, nil, ErrCorrupt
+				return id, digest, nil, compressed, rawBuf, ErrCorrupt
 			}
 			entry.dataOffset = blobOffset + entry.ExtentOffset
 		}
 	}
 	if err = validateWaveExtents(batches, blobSize); err != nil || !cursor.empty() {
-		return id, digest, nil, ErrCorrupt
+		return id, digest, nil, compressed, rawBuf, ErrCorrupt
 	}
-	return id, digest, batches, nil
+	return id, digest, batches, compressed, rawBuf, nil
 }
 
-func (e *Engine) eventsForDecoded(batches []ReadyBatch, frameOffset, sequence uint64, id WaveID, digest [32]byte) ([]segmentEvent, error) {
-	return e.eventsForDecodedInto(nil, batches, frameOffset, sequence, id, digest)
+func (e *Engine) eventsForDecoded(batches []ReadyBatch, frameOffset, sequence uint64, id WaveID, digest [32]byte, compressed bool) ([]segmentEvent, error) {
+	return e.eventsForDecodedInto(nil, batches, frameOffset, sequence, id, digest, compressed)
 }
 
-func (e *Engine) eventsForDecodedInto(dst []segmentEvent, batches []ReadyBatch, frameOffset, sequence uint64, id WaveID, digest [32]byte) ([]segmentEvent, error) {
+func (e *Engine) eventsForDecodedInto(dst []segmentEvent, batches []ReadyBatch, frameOffset, sequence uint64, id WaveID, digest [32]byte, compressed bool) ([]segmentEvent, error) {
 	needed := 1 + len(batches)
 	for i := range batches {
 		needed += len(batches[i].Entries)
@@ -375,7 +408,13 @@ func (e *Engine) eventsForDecodedInto(dst []segmentEvent, batches []ReadyBatch, 
 			}
 			// Match prepareWave: only authenticated blob extents carry a
 			// BatchID in their entry route. Inline payloads have no extent AAD.
-			events = append(events, segmentEvent{Kind: kind, GroupID: batch.GroupID, Index: entry.Index, Term: entry.Term, Offset: frameOffset + entry.dataOffset, Bytes: bytes, DataOffset: entry.DataOffset, DataBytes: entry.DataBytes, ReadyID: entry.ExtentID, Reference: reference})
+			entryOffset := frameOffset + entry.dataOffset
+			var entryFrameOffset uint64
+			if compressed {
+				entryOffset = entry.dataOffset
+				entryFrameOffset = frameOffset
+			}
+			events = append(events, segmentEvent{Kind: kind, GroupID: batch.GroupID, Index: entry.Index, Term: entry.Term, Offset: entryOffset, Bytes: bytes, DataOffset: entry.DataOffset, DataBytes: entry.DataBytes, FrameOffset: entryFrameOffset, ReadyID: entry.ExtentID, Reference: reference})
 		}
 		if batch.TruncateIndex != 0 {
 			events = append(events, segmentEvent{Kind: eventPrefix, GroupID: batch.GroupID, Index: batch.TruncateIndex, Term: batch.TruncateTerm})

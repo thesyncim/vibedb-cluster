@@ -91,6 +91,9 @@ func (e *Engine) reserve(frameBytes, events, waveIDs int, frame []byte) error {
 	} else if frameBytes > cap(e.frameBuf) {
 		e.frameBuf = make([]byte, 0, frameBytes)
 	}
+	if frame == nil && frameBytes >= waveLZ4HeaderBytes+waveLZ4MinPayloadBytes && cap(e.lz4Buf) < frameBytes {
+		e.lz4Buf = make([]byte, frameBytes)
+	}
 	if events > cap(e.eventScratch) {
 		e.eventScratch = make([]segmentEvent, 0, events)
 	}

@@ -27,7 +27,7 @@ func readySpanFrame(t *testing.T, span, readyID uint64) []byte {
 		t.Fatal(err)
 	}
 	result := bytes.Clone(frame)
-	sealWaveHeader(result, 1, wave.ID)
+	sealWaveHeader(result, RecordWave, 1, wave.ID)
 	return result
 }
 
@@ -36,7 +36,7 @@ func resealUnauthenticatedFrame(frame []byte) {
 	copy(frame[40:72], digest[:])
 	var id WaveID
 	copy(id[:], frame[16:32])
-	sealWaveHeader(frame, binary.LittleEndian.Uint64(frame[8:16]), id)
+	sealWaveHeader(frame, RecordWave, binary.LittleEndian.Uint64(frame[8:16]), id)
 }
 
 func readySpanIdentityOffsets(frame []byte) (version, span, digest int, err error) {
@@ -258,7 +258,7 @@ func TestReadySpanTornFrameDoesNotAdvanceState(t *testing.T) {
 		t.Fatal(err)
 	}
 	frame = bytes.Clone(frame)
-	sealWaveHeader(frame, 2, waveID(2))
+	sealWaveHeader(frame, RecordWave, 2, waveID(2))
 	cut := len(frame) - 1
 	if _, err := e.log.active.WriteAt(frame[:cut], int64(e.log.activeOffset)); err != nil {
 		t.Fatal(err)

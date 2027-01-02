@@ -338,6 +338,7 @@ func (e *Engine) rebuild() error {
 	var frameHeaderBuf [recordHeaderBytes]byte
 	frameHeader := frameHeaderBuf[:]
 	var frameBuf []byte
+	var rawBuf []byte
 	var eventsBuf []segmentEvent
 	for off < scanEnd {
 		remaining := scanEnd - off
@@ -350,7 +351,7 @@ func (e *Engine) rebuild() error {
 		if e.recoveryIO != nil {
 			e.recoveryIO.activeScanBytes += recordHeaderBytes
 		}
-		total, headerErr := inspectWaveHeader(frameHeader)
+		total, _, headerErr := inspectWaveHeader(frameHeader)
 		if headerErr != nil {
 			if !pendingSeal && off >= sealMarker && e.isTornWaveHeader(frameHeader, off, scanEnd) && e.isTornActiveTail(off, scanEnd) {
 				break
@@ -371,14 +372,15 @@ func (e *Engine) rebuild() error {
 		if e.recoveryIO != nil {
 			e.recoveryIO.activeScanBytes += total - recordHeaderBytes
 		}
-		id, digest, batches, parseErr := decodeWaveFrameForEngine(frame, e.sequence+1, e)
+		id, digest, batches, compressed, nextRawBuf, parseErr := decodeWaveFrameWithBuf(frame, e.sequence+1, e, rawBuf)
+		rawBuf = nextRawBuf
 		if parseErr != nil {
 			if !pendingSeal && off >= sealMarker && isTornWavePayload(frame, off) && e.isTornActiveTail(off, scanEnd) {
 				break
 			}
 			return fmt.Errorf("rebuild decode active segment %d sequence %d: %w", header.ID, e.sequence+1, parseErr)
 		}
-		events, applyErr := e.eventsForDecodedInto(eventsBuf[:0], batches, off, e.sequence+1, id, digest)
+		events, applyErr := e.eventsForDecodedInto(eventsBuf[:0], batches, off, e.sequence+1, id, digest, compressed)
 		if applyErr != nil {
 			return fmt.Errorf("rebuild prepare active segment %d sequence %d: %w", header.ID, e.sequence+1, applyErr)
 		}
@@ -474,7 +476,7 @@ func verifySealedRuns(file *os.File, segment SegmentMeta, header sealedIndexHead
 			if routeErr != nil {
 				return routeErr
 			}
-			want := routeEntry{Term: active[j].Term, Type: uint16(active[j].Type), ExtentOffset: active[j].Offset, ExtentBytes: active[j].Bytes, ExtentID: active[j].ExtentID, DataOffset: active[j].DataOffset, DataBytes: active[j].DataBytes, BatchID: active[j].BatchID}
+			want := routeEntry{Term: active[j].Term, Type: uint16(active[j].Type), ExtentOffset: active[j].Offset, ExtentBytes: active[j].Bytes, ExtentID: active[j].ExtentID, DataOffset: active[j].DataOffset, DataBytes: active[j].DataBytes, FrameOffset: active[j].FrameOffset, BatchID: active[j].BatchID}
 			if route != want {
 				return ErrCorrupt
 			}
@@ -556,6 +558,7 @@ func verifyWaveFrames(file *os.File, end, segmentID uint64, verifier *Engine) ([
 	var headerBuf [recordHeaderBytes]byte
 	header := headerBuf[:]
 	var frameBuf []byte
+	var rawBuf []byte
 	var events []segmentEvent
 	var records uint64
 	for off < end {
@@ -565,7 +568,7 @@ func verifyWaveFrames(file *os.File, end, segmentID uint64, verifier *Engine) ([
 		if _, err := file.ReadAt(header, int64(off)); err != nil {
 			return nil, 0, err
 		}
-		total, err := inspectWaveHeader(header)
+		total, _, err := inspectWaveHeader(header)
 		if err != nil || total > end-off {
 			return nil, 0, ErrCorrupt
 		}
@@ -577,11 +580,12 @@ func verifyWaveFrames(file *os.File, end, segmentID uint64, verifier *Engine) ([
 		if _, err = file.ReadAt(frame[recordHeaderBytes:], int64(off+recordHeaderBytes)); err != nil {
 			return nil, 0, err
 		}
-		id, digest, batches, err := decodeWaveFrameForEngine(frame, verifier.sequence+1, verifier)
+		id, digest, batches, compressed, nextRawBuf, err := decodeWaveFrameWithBuf(frame, verifier.sequence+1, verifier, rawBuf)
+		rawBuf = nextRawBuf
 		if err != nil {
 			return nil, 0, err
 		}
-		decoded, err := verifier.eventsForDecoded(batches, off, verifier.sequence+1, id, digest)
+		decoded, err := verifier.eventsForDecoded(batches, off, verifier.sequence+1, id, digest, compressed)
 		if err != nil {
 			return nil, 0, err
 		}

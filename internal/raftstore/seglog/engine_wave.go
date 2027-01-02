@@ -1,10 +1,105 @@
 package seglog
 
 import (
+	"encoding/binary"
+	"hash/crc32"
 	"math/bits"
+	"os"
+	"sync"
 
+	"github.com/pierrec/lz4/v4"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
+
+// lz4WaveDecoder owns reusable frame and decompression scratch buffers for a
+// single segment reader (or engine fallback), avoiding raw sync.Pool usage and
+// steady-state heap allocations.
+type lz4WaveDecoder struct {
+	mu    sync.Mutex
+	hdr   [recordHeaderBytes]byte
+	frame []byte
+	raw   []byte
+}
+
+func (e *Engine) maybeCompressWaveFrame(rawFrame []byte) ([]byte, uint16) {
+	if len(rawFrame) < 72+waveLZ4MinPayloadBytes || len(rawFrame) > maxRecordBytes {
+		return rawFrame, RecordWave
+	}
+	rawPayload := rawFrame[72:]
+	// Require strictly fewer stored bytes than RecordWave:
+	// 4-byte rawLen header + compressedBytes < len(rawPayload).
+	maxCompressed := len(rawPayload) - 5
+	needed := waveLZ4HeaderBytes + maxCompressed
+	if cap(e.lz4Buf) < needed {
+		e.lz4Buf = make([]byte, needed)
+	}
+	dst := e.lz4Buf[waveLZ4HeaderBytes:needed]
+	n, err := e.lz4Comp.CompressBlock(rawPayload, dst)
+	if err != nil || n <= 0 || 4+n >= len(rawPayload) {
+		return rawFrame, RecordWave
+	}
+	out := e.lz4Buf[:waveLZ4HeaderBytes+n]
+	copy(out[40:72], rawFrame[40:72])
+	binary.LittleEndian.PutUint32(out[72:76], uint32(len(rawPayload)))
+	return out, RecordWaveLZ4
+}
+
+func decompressWavePayload(frame []byte, dst []byte) ([]byte, []byte, error) {
+	if len(frame) <= waveLZ4HeaderBytes {
+		return nil, dst, ErrCorrupt
+	}
+	rawLen := uint64(binary.LittleEndian.Uint32(frame[72:76]))
+	// Enforce strict bounds before allocating or writing to block decompression bombs.
+	if rawLen < waveLZ4MinPayloadBytes || rawLen > maxRecordBytes-72 || uint64(len(frame)-72) >= rawLen {
+		return nil, dst, ErrCorrupt
+	}
+	if uint64(cap(dst)) < rawLen {
+		dst = make([]byte, rawLen)
+	}
+	raw := dst[:rawLen]
+	n, err := lz4.UncompressBlock(frame[waveLZ4HeaderBytes:], raw)
+	if err != nil || uint64(n) != rawLen {
+		return nil, dst, ErrCorrupt
+	}
+	return raw, dst, nil
+}
+
+func readCompressedEntry(file *os.File, decoder *lz4WaveDecoder, location EntryLocation, result []byte) ([]byte, error) {
+	if location.FrameOffset < segmentHeaderBytes || location.Offset < 72 {
+		return nil, ErrCorrupt
+	}
+	decoder.mu.Lock()
+	defer decoder.mu.Unlock()
+	if _, err := file.ReadAt(decoder.hdr[:], int64(location.FrameOffset)); err != nil {
+		return nil, err
+	}
+	total, compressed, err := inspectWaveHeader(decoder.hdr[:])
+	if err != nil || !compressed || total <= waveLZ4HeaderBytes || total > maxRecordBytes {
+		return nil, ErrCorrupt
+	}
+	if uint64(cap(decoder.frame)) < total {
+		decoder.frame = make([]byte, total)
+	}
+	frame := decoder.frame[:total]
+	copy(frame[:recordHeaderBytes], decoder.hdr[:])
+	if _, err = file.ReadAt(frame[recordHeaderBytes:], int64(location.FrameOffset+recordHeaderBytes)); err != nil {
+		return nil, err
+	}
+	if binary.LittleEndian.Uint32(frame[32:36]) != crc32.Checksum(frame[40:], crcTable) {
+		return nil, ErrCorrupt
+	}
+	payload, rawBuf, err := decompressWavePayload(frame, decoder.raw)
+	decoder.raw = rawBuf
+	if err != nil {
+		return nil, err
+	}
+	payloadOff := location.Offset - 72
+	if payloadOff > uint64(len(payload)) || location.Bytes > uint64(len(payload))-payloadOff {
+		return nil, ErrCorrupt
+	}
+	copy(result, payload[payloadOff:payloadOff+location.Bytes])
+	return result, nil
+}
 
 func (e *Engine) prepareWave(w Wave, validateState bool) ([]byte, [32]byte, []segmentEvent, error) {
 	return e.prepareWaveWithGroups(w, validateState, nil)
