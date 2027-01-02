@@ -121,7 +121,7 @@ func (transport *OrdinaryTransport) recordPeerFailure(
 // header has passed parseFrame. Authority frames intentionally have no Raft
 // message index/term and retain zero values.
 func outboundFrameMetadata(header frameHeader, payload []byte) (int32, uint64, uint64) {
-	if header.kind != frameKindOrdinary {
+	if header.kind != frameKindOrdinary || header.flags == frameFlagLZ4 {
 		return 0, 0, 0
 	}
 	var msgType int32

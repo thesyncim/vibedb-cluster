@@ -4,6 +4,8 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
+
+	"github.com/pierrec/lz4/v4"
 )
 
 type ordinaryPeerState uint8
@@ -57,6 +59,7 @@ type ordinaryPeer struct {
 	wake           chan struct{}
 
 	writeBuffer   []byte
+	lz4Comp       *lz4.Compressor
 	directFrame   *pooledFrameBuffer
 	batchFrames   []*pooledFrameBuffer
 	releaseFrames []*pooledFrameBuffer

@@ -6,6 +6,7 @@ import (
 
 	"github.com/thesyncim/vibedb-cluster/internal/raftmember"
 	pb "go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
 )
 
 func FuzzDecodeInbound(f *testing.F) {
@@ -54,6 +55,14 @@ func FuzzDecodeInbound(f *testing.F) {
 	mislabeled := bytes.Clone(frameTestEncode(f, sender, group, frameTestMessage(pb.MsgApp, from, to)))
 	mislabeled[6] = frameKindPing
 	f.Add(mislabeled)
+	lz4Msg := lz4TestAppMessage(from, to, lz4TestCompressibleData(1024))
+	lz4Frame := frameTestEncode(f, sender, group, lz4Msg)
+	f.Add(lz4Frame)
+	for _, offset := range []int{7, FrameHeaderBytes, FrameHeaderBytes + 4, len(lz4Frame) - 1} {
+		damaged := bytes.Clone(lz4Frame)
+		damaged[offset] ^= 0xff
+		f.Add(damaged)
+	}
 
 	f.Fuzz(func(t *testing.T, frame []byte) {
 		inbound, err := receiver.DecodeInbound(testPeerIdentity(receiver, sender.LocalNode()), frame)
@@ -82,7 +91,17 @@ func FuzzDecodeInbound(f *testing.F) {
 		if err != nil {
 			t.Fatalf("accepted frame cannot be re-encoded: %v", err)
 		}
-		if destination != receiver.LocalNode() || !bytes.Equal(reencoded, frame) {
+		if destination != receiver.LocalNode() {
+			t.Fatalf("accepted frame re-encoded to unexpected destination: %x", destination)
+		}
+		if frame[7] == frameFlagLZ4 || reencoded[7] == frameFlagLZ4 {
+			redecoded, reErr := receiver.DecodeInbound(testPeerIdentity(receiver, sender.LocalNode()), reencoded)
+			if reErr != nil || !proto.Equal(redecoded.Message, inbound.Message) ||
+				redecoded.Quiescence != inbound.Quiescence ||
+				redecoded.PayloadBytes() != inbound.PayloadBytes() {
+				t.Fatalf("accepted LZ4-eligible frame failed round-trip: err=%v", reErr)
+			}
+		} else if !bytes.Equal(reencoded, frame) {
 			t.Fatalf("accepted frame is not the unique canonical encoding")
 		}
 	})

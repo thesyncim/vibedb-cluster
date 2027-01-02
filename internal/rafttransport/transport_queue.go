@@ -372,6 +372,18 @@ func (transport *OrdinaryTransport) buildPeerBatch(peer *ordinaryPeer) ([]byte, 
 		frame := peer.batchFrames[0]
 		if frame != nil && frame.framed &&
 			len(frame.record) == StreamRecordHeaderBytes+len(frame.bytes) {
+			if len(frame.bytes) >= FrameHeaderBytes+frameLZ4MinPayloadBytes &&
+				frame.bytes[6] == frameKindOrdinary && frame.bytes[7] == 0 {
+				if cap(peer.writeBuffer) < wireBytes {
+					peer.writeBuffer = make([]byte, wireBytes)
+				} else {
+					peer.writeBuffer = peer.writeBuffer[:wireBytes]
+				}
+				if written, ok := appendOrdinaryRecord(&peer.lz4Comp, peer.writeBuffer, frame.bytes, true); ok {
+					peer.batchFrames[0] = nil
+					return peer.writeBuffer[:written], 1
+				}
+			}
 			peer.batchFrames[0] = nil
 			peer.directFrame = frame
 			return frame.record, 1
@@ -393,9 +405,8 @@ func (transport *OrdinaryTransport) buildPeerBatch(peer *ordinaryPeer) ([]byte, 
 			transport.cancel(ErrFrameTooLarge)
 			return nil, 0
 		}
-		binary.BigEndian.PutUint32(peer.writeBuffer[off:off+StreamRecordHeaderBytes], uint32(len(frame)))
-		off += StreamRecordHeaderBytes
-		off += copy(peer.writeBuffer[off:], frame)
+		written, _ := appendOrdinaryRecord(&peer.lz4Comp, peer.writeBuffer[off:], frame, false)
+		off += written
 	}
 	return peer.writeBuffer[:off], frames
 }
@@ -493,6 +504,7 @@ func (transport *OrdinaryTransport) drainQueues() {
 		drainedBytes += freedBytes
 		clear(peer.writeBuffer)
 		peer.writeBuffer = nil
+		peer.lz4Comp = nil
 		peer.directFrame = nil
 		peer.mu.Unlock()
 	}
