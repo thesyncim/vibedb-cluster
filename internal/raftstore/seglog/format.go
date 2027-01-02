@@ -29,13 +29,18 @@ const (
 	eventBlobEntryConfV2  uint16 = 14
 	eventIncarnation      uint16 = 15
 	eventWaveRef          uint16 = 16
+	RecordWaveLZ4         uint16 = 17
 
-	segmentIdentityBytes = 128
-	segmentHeaderBytes   = segmentIdentityBytes + reserveHeaderBytes
-	recordHeaderBytes    = 40
-	segmentFooterBytes   = 160
-	maxSegmentIndexBytes = 64 << 20
-	maxRecordBytes       = 64 << 20
+	segmentIdentityBytes   = 128
+	segmentHeaderBytes     = segmentIdentityBytes + reserveHeaderBytes
+	recordHeaderBytes      = 40
+	segmentFooterBytes     = 160
+	maxSegmentIndexBytes   = 64 << 20
+	maxRecordBytes         = 64 << 20
+	waveLZ4MinPayloadBytes = 1024
+	// waveLZ4HeaderBytes is the fixed prefix of a RecordWaveLZ4 frame:
+	// 40B record header + 32B keyed digest + 4B uncompressed payload length.
+	waveLZ4HeaderBytes = 76
 	// MaximumWaveBytes is the exact encoded-frame ceiling accepted by the
 	// canonical node log. Node admission geometry is sealed independently of
 	// segment capacity and must never advertise a larger wave.
@@ -102,6 +107,7 @@ type segmentEvent struct {
 	Incarnation, ReadyID                uint64
 	ReadySpan                           uint64
 	DataOffset, DataBytes               uint64
+	FrameOffset                         uint64
 	Reference                           [16]byte
 	ReadyDigest                         [16]byte
 	Digest                              [32]byte

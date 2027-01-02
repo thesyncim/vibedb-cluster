@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pierrec/lz4/v4"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -93,6 +94,10 @@ type EntryLocation struct {
 	DataOffset, DataBytes                 uint64
 	BatchID                               WaveID
 	ExtentID                              uint64
+	// FrameOffset is the physical byte offset of the containing RecordWaveLZ4
+	// frame when non-zero. Zero means Offset is the direct physical byte offset
+	// inside an uncompressed RecordWave frame.
+	FrameOffset uint64
 }
 type GroupState struct {
 	Hard                        HardState
@@ -133,6 +138,7 @@ type segmentReader struct {
 	file       *os.File
 	routesMu   sync.Mutex
 	routes     *LazyRouteReader
+	lz4        lz4WaveDecoder
 	leases     atomic.Uint32
 	detached   atomic.Bool
 	state      segmentReaderState
@@ -247,6 +253,9 @@ type Engine struct {
 	sequence            uint64
 	lastAppendGroups    int
 	frameBuf            []byte
+	lz4Comp             lz4.Compressor
+	lz4Buf              []byte
+	lz4Decoder          lz4WaveDecoder
 	eventScratch        []segmentEvent
 	syncData            func(*os.File) error
 	writeAt             func(*os.File, []byte, int64) (int, error)

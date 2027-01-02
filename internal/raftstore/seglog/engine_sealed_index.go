@@ -288,15 +288,16 @@ func (e *Engine) marshalEngineSealedIndex(dataBytes uint64) ([]byte, int, error)
 		minExtent, maxExtent := uint64(math.MaxUint64), uint64(0)
 		for i := range active {
 			location := active[i]
-			routes[i] = routeEntry{Term: location.Term, Type: uint16(location.Type), ExtentOffset: location.Offset, ExtentBytes: location.Bytes, ExtentID: location.ExtentID, DataOffset: location.DataOffset, DataBytes: location.DataBytes, BatchID: location.BatchID}
+			routes[i] = routeEntry{Term: location.Term, Type: uint16(location.Type), ExtentOffset: location.Offset, ExtentBytes: location.Bytes, ExtentID: location.ExtentID, DataOffset: location.DataOffset, DataBytes: location.DataBytes, FrameOffset: location.FrameOffset, BatchID: location.BatchID}
 			if !validRouteEntry(routes[i]) {
 				return nil, 0, ErrCorrupt
 			}
-			if location.Offset < minExtent {
-				minExtent = location.Offset
+			physStart, physEnd := routes[i].physicalStart(), routes[i].physicalEnd()
+			if physStart < minExtent {
+				minExtent = physStart
 			}
-			if end := routes[i].ExtentOffset + routes[i].ExtentBytes; end > maxExtent {
-				maxExtent = end
+			if physEnd > maxExtent {
+				maxExtent = physEnd
 			}
 		}
 		run.ExtentOffset, run.ExtentBytes = minExtent, maxExtent-minExtent
@@ -314,13 +315,14 @@ func (e *Engine) marshalEngineSealedIndex(dataBytes uint64) ([]byte, int, error)
 				return nil, 0, err
 			}
 			arenaEnd := len(routeArena)
-			blockMin, blockMax := routes[first].ExtentOffset, routes[first].ExtentOffset+routes[first].ExtentBytes
+			blockMin, blockMax := routes[first].physicalStart(), routes[first].physicalEnd()
 			for i := first + 1; i < last; i++ {
-				if routes[i].ExtentOffset < blockMin {
-					blockMin = routes[i].ExtentOffset
+				physStart, physEnd := routes[i].physicalStart(), routes[i].physicalEnd()
+				if physStart < blockMin {
+					blockMin = physStart
 				}
-				if end := routes[i].ExtentOffset + routes[i].ExtentBytes; end > blockMax {
-					blockMax = end
+				if physEnd > blockMax {
+					blockMax = physEnd
 				}
 			}
 			blocks = append(blocks, pendingRouteBlock{groupID: groupID, ordinal: uint32((first) / sealedDefaultBlockEntries), extentOffset: blockMin, extentBytes: blockMax - blockMin, arenaStart: arenaStart, arenaEnd: arenaEnd, entries: uint32(last - first)})

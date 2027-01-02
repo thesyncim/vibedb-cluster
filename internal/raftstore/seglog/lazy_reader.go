@@ -287,8 +287,8 @@ func (r *LazyRouteReader) loadBlock(run sealedRunRef, routeFirst, routeLast uint
 		return nil, err
 	}
 	for i := range decoded {
-		end := decoded[i].ExtentOffset + decoded[i].ExtentBytes
-		if decoded[i].ExtentOffset < uint64(descriptor.ExtentOffset) || end < decoded[i].ExtentOffset || end > descriptorExtentEnd {
+		start, end := decoded[i].physicalStart(), decoded[i].physicalEnd()
+		if start < uint64(descriptor.ExtentOffset) || end < start || end > descriptorExtentEnd {
 			return nil, ErrCorrupt
 		}
 	}

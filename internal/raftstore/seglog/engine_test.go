@@ -1489,7 +1489,7 @@ func TestEntryTypeMalformedRejected(t *testing.T) {
 	malformed[78] = 3 // batch-count, group, flags, count, index, term, then type.
 	digest := sha256.Sum256(malformed[72:])
 	copy(malformed[40:72], digest[:])
-	sealWaveHeader(malformed, 1, valid.ID)
+	sealWaveHeader(malformed, RecordWave, 1, valid.ID)
 	if _, _, _, err = decodeWaveFrame(malformed, 1); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("decode malformed type=%v", err)
 	}
@@ -1672,7 +1672,7 @@ func TestWaveVerifierEnforcesCrossFrameSequence(t *testing.T) {
 	if _, err := e.log.active.ReadAt(firstHeader, segmentHeaderBytes); err != nil {
 		t.Fatal(err)
 	}
-	firstBytes, err := inspectWaveHeader(firstHeader)
+	firstBytes, _, err := inspectWaveHeader(firstHeader)
 	if err != nil {
 		t.Fatal(err)
 	}

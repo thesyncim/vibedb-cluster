@@ -279,8 +279,23 @@ type routeEntry struct {
 	Term, ExtentOffset, ExtentBytes uint64
 	ExtentID                        uint64
 	DataOffset, DataBytes           uint64
+	FrameOffset                     uint64
 	Type                            uint16
 	BatchID                         WaveID
+}
+
+func (entry routeEntry) physicalStart() uint64 {
+	if entry.FrameOffset != 0 {
+		return entry.FrameOffset
+	}
+	return entry.ExtentOffset
+}
+
+func (entry routeEntry) physicalEnd() uint64 {
+	if entry.FrameOffset != 0 {
+		return entry.FrameOffset + waveLZ4HeaderBytes
+	}
+	return entry.ExtentOffset + entry.ExtentBytes
 }
 
 type routeDescriptor struct {
@@ -308,7 +323,10 @@ const (
 	runInline
 	summaryTail
 	summaryWave
+	runInlineLZ4
 )
+
+const routeFlagLZ4 byte = 0x20
 
 func appendRunDirectory(dst []byte, runs []sealedGroupRun) ([]byte, error) {
 	previousGroup := uint64(0)
@@ -316,7 +334,7 @@ func appendRunDirectory(dst []byte, runs []sealedGroupRun) ([]byte, error) {
 		run := &runs[i]
 		inline := run.DescriptorCount == 0
 		controlOnly := run.First == 0 && run.Last == 0 && run.DescriptorCount == 0 && run.ExtentBytes == 0
-		if run.GroupID == 0 || run.GroupID <= previousGroup || !controlOnly && (run.First == 0 || run.Last < run.First || run.BlockEntries == 0 || inline && (run.First != run.Last || !validRouteEntry(run.Inline) || run.Inline.ExtentOffset < run.ExtentOffset)) {
+		if run.GroupID == 0 || run.GroupID <= previousGroup || !controlOnly && (run.First == 0 || run.Last < run.First || run.BlockEntries == 0 || inline && (run.First != run.Last || !validRouteEntry(run.Inline) || run.Inline.physicalStart() < run.ExtentOffset)) {
 			return nil, ErrCorrupt
 		}
 		dst = appendUvarint(dst, run.GroupID-previousGroup)
@@ -330,6 +348,9 @@ func appendRunDirectory(dst []byte, runs []sealedGroupRun) ([]byte, error) {
 		flags := summaryFlags(run.Summary, summaryWave)
 		if inline && !controlOnly {
 			flags |= runInline
+			if run.Inline.FrameOffset != 0 {
+				flags |= runInlineLZ4
+			}
 		}
 		flags |= summaryTail
 		dst = append(dst, flags)
@@ -338,12 +359,19 @@ func appendRunDirectory(dst []byte, runs []sealedGroupRun) ([]byte, error) {
 		if flags&runInline != 0 {
 			dst = appendUvarint(dst, run.Inline.Term)
 			dst = appendUvarint(dst, uint64(run.Inline.Type))
-			dst = appendUvarint(dst, run.Inline.ExtentOffset-run.ExtentOffset)
+			if flags&runInlineLZ4 != 0 {
+				dst = appendUvarint(dst, run.Inline.ExtentOffset)
+			} else {
+				dst = appendUvarint(dst, run.Inline.ExtentOffset-run.ExtentOffset)
+			}
 			dst = appendUvarint(dst, run.Inline.ExtentBytes)
 			dst = appendUvarint(dst, run.Inline.ExtentID)
 			dst = appendUvarint(dst, run.Inline.DataOffset)
 			dst = appendUvarint(dst, run.Inline.DataBytes)
 			dst = append(dst, run.Inline.BatchID[:]...)
+			if flags&runInlineLZ4 != 0 {
+				dst = appendUvarint(dst, run.Inline.FrameOffset-run.ExtentOffset)
+			}
 		}
 		var err error
 		dst, err = appendSummaryFields(dst, run.Summary, flags, summaryWave, false)
@@ -390,7 +418,7 @@ func decodeRunDirectoryInto(src []byte, count uint64, dst []sealedGroupRun) ([]s
 		run.ExtentOffset = cursor.uvarint()
 		run.ExtentBytes = cursor.uvarint()
 		flags := cursor.byte()
-		if cursor.err != nil || flags & ^byte(summaryHard|summaryTruncate|summaryCheckpoint|summaryReady|runInline|summaryTail|summaryWave) != 0 || flags&summaryTail == 0 {
+		if cursor.err != nil || flags & ^byte(summaryHard|summaryTruncate|summaryCheckpoint|summaryReady|runInline|summaryTail|summaryWave|runInlineLZ4) != 0 || flags&summaryTail == 0 || flags&runInlineLZ4 != 0 && flags&runInline == 0 {
 			return nil, ErrCorrupt
 		}
 		run.Summary.LastIndex = cursor.uvarint()
@@ -399,16 +427,30 @@ func decodeRunDirectoryInto(src []byte, count uint64, dst []sealedGroupRun) ([]s
 			run.Inline.Term = cursor.uvarint()
 			entryType := cursor.uvarint()
 			offsetDelta := cursor.uvarint()
-			if entryType > uint64(eventBlobEntryConfV2) || offsetDelta > ^uint64(0)-run.ExtentOffset {
+			if entryType > uint64(eventBlobEntryConfV2) || flags&runInlineLZ4 == 0 && offsetDelta > ^uint64(0)-run.ExtentOffset {
 				return nil, ErrCorrupt
 			}
 			run.Inline.Type = uint16(entryType)
-			run.Inline.ExtentOffset = run.ExtentOffset + offsetDelta
+			if flags&runInlineLZ4 != 0 {
+				run.Inline.ExtentOffset = offsetDelta
+			} else {
+				run.Inline.ExtentOffset = run.ExtentOffset + offsetDelta
+			}
 			run.Inline.ExtentBytes = cursor.uvarint()
 			run.Inline.ExtentID = cursor.uvarint()
 			run.Inline.DataOffset = cursor.uvarint()
 			run.Inline.DataBytes = cursor.uvarint()
 			cursor.fixed(run.Inline.BatchID[:])
+			if flags&runInlineLZ4 != 0 {
+				frameDelta := cursor.uvarint()
+				if cursor.err != nil || frameDelta > ^uint64(0)-run.ExtentOffset {
+					return nil, ErrCorrupt
+				}
+				run.Inline.FrameOffset = run.ExtentOffset + frameDelta
+				if run.Inline.FrameOffset == 0 {
+					return nil, ErrCorrupt
+				}
+			}
 		}
 		readSummaryFields(&run.Summary, flags, summaryWave, false, cursor.uvarint, cursor.fixed)
 		if flags&summaryWave != 0 {
@@ -443,7 +485,19 @@ func decodeRunDirectoryInto(src []byte, count uint64, dst []sealedGroupRun) ([]s
 }
 
 func validRouteEntry(entry routeEntry) bool {
-	return entry.Term != 0 && entry.ExtentOffset <= sealedMaxSegmentBytes && entry.ExtentBytes <= sealedMaxSegmentBytes-entry.ExtentOffset && entry.DataOffset <= entry.ExtentBytes && entry.DataBytes <= entry.ExtentBytes-entry.DataOffset && entry.Type <= 2
+	if entry.Term == 0 || entry.Type > 2 {
+		return false
+	}
+	if entry.FrameOffset != 0 {
+		return entry.FrameOffset >= segmentHeaderBytes &&
+			entry.FrameOffset <= sealedMaxSegmentBytes-waveLZ4HeaderBytes &&
+			entry.ExtentOffset >= 72 &&
+			entry.ExtentOffset <= maxRecordBytes &&
+			entry.ExtentBytes <= maxRecordBytes-entry.ExtentOffset &&
+			entry.DataOffset <= entry.ExtentBytes &&
+			entry.DataBytes <= entry.ExtentBytes-entry.DataOffset
+	}
+	return entry.ExtentOffset <= sealedMaxSegmentBytes && entry.ExtentBytes <= sealedMaxSegmentBytes-entry.ExtentOffset && entry.DataOffset <= entry.ExtentBytes && entry.DataBytes <= entry.ExtentBytes-entry.DataOffset
 }
 
 // appendRoutePayload uses implicit contiguous indexes. Terms are signed deltas;
@@ -451,7 +505,9 @@ func validRouteEntry(entry routeEntry) bool {
 // within-extent slice. The descriptor MAC authenticates these canonical bytes.
 func appendRoutePayload(dst []byte, entries []routeEntry) ([]byte, error) {
 	start := len(dst)
-	previousTerm, previousExtent, previousExtentBytes, previousDataEnd := uint64(0), uint64(0), uint64(0), uint64(0)
+	previousTerm, previousPhysical, previousPhysicalBytes := uint64(0), uint64(0), uint64(0)
+	previousExtent, previousExtentBytes, previousDataEnd := uint64(0), uint64(0), uint64(0)
+	previousFrameOffset := uint64(0)
 	previousExtentID := uint64(0)
 	var previousBatch WaveID
 	for i := range entries {
@@ -459,11 +515,14 @@ func appendRoutePayload(dst []byte, entries []routeEntry) ([]byte, error) {
 		if !validRouteEntry(entry) {
 			return nil, ErrCorrupt
 		}
-		newExtent := i == 0 || entry.ExtentOffset != previousExtent
+		newExtent := i == 0 || entry.FrameOffset != previousFrameOffset || entry.ExtentOffset != previousExtent
 		flags := byte(entry.Type & 0x0f)
 		encodedTerm, deltaOK := signedDelta(previousTerm, entry.Term)
 		if !deltaOK {
 			flags |= 0x40
+		}
+		if entry.FrameOffset != 0 {
+			flags |= routeFlagLZ4
 		}
 		if newExtent {
 			flags |= 0x80
@@ -475,13 +534,23 @@ func appendRoutePayload(dst []byte, entries []routeEntry) ([]byte, error) {
 			dst = appendUvarint(dst, entry.Term)
 		}
 		if newExtent {
-			if i != 0 && (entry.ExtentOffset <= previousExtent || previousExtentBytes > entry.ExtentOffset-previousExtent) {
-				return nil, ErrCorrupt
+			physStart, physEnd := entry.physicalStart(), entry.physicalEnd()
+			if i != 0 {
+				sameLZ4Wave := entry.FrameOffset != 0 && entry.FrameOffset == previousFrameOffset
+				if !sameLZ4Wave && (physStart <= previousPhysical || previousPhysicalBytes > physStart-previousPhysical) {
+					return nil, ErrCorrupt
+				}
 			}
-			dst = appendUvarint(dst, entry.ExtentOffset-previousExtent)
+			dst = appendUvarint(dst, physStart-previousPhysical)
+			if entry.FrameOffset != 0 {
+				dst = appendUvarint(dst, entry.ExtentOffset)
+			}
 			dst = appendUvarint(dst, entry.ExtentBytes)
 			dst = appendUvarint(dst, entry.ExtentID)
 			dst = append(dst, entry.BatchID[:]...)
+			previousPhysical = physStart
+			previousPhysicalBytes = physEnd - physStart
+			previousFrameOffset = entry.FrameOffset
 			previousExtent = entry.ExtentOffset
 			previousExtentBytes, previousDataEnd = entry.ExtentBytes, 0
 			previousBatch, previousExtentID = entry.BatchID, entry.ExtentID
@@ -505,13 +574,15 @@ func decodeRoutePayload(src []byte, count uint32, dst []routeEntry) ([]routeEntr
 	}
 	dst = dst[:count]
 	cursor := canonicalCursor{data: src}
-	previousTerm, previousExtent, extentBytes, previousDataEnd := uint64(0), uint64(0), uint64(0), uint64(0)
+	previousTerm, previousPhysical, previousPhysicalBytes := uint64(0), uint64(0), uint64(0)
+	previousExtent, extentBytes, previousDataEnd := uint64(0), uint64(0), uint64(0)
+	frameOffset := uint64(0)
 	extentID := uint64(0)
 	var batchID WaveID
 	for i := range dst {
 		flags := cursor.byte()
 		encodedDelta := cursor.uvarint()
-		if cursor.err != nil || flags&0x30 != 0 || uint16(flags&0x0f) > 2 {
+		if cursor.err != nil || flags&0x10 != 0 || uint16(flags&0x0f) > 2 {
 			return nil, ErrCorrupt
 		}
 		term, ok := applySignedDelta(previousTerm, encodedDelta)
@@ -524,20 +595,38 @@ func decodeRoutePayload(src []byte, count uint32, dst []routeEntry) ([]routeEntr
 		if !ok || term == 0 {
 			return nil, ErrCorrupt
 		}
+		isLZ4 := flags&routeFlagLZ4 != 0
 		if flags&0x80 != 0 {
 			delta := cursor.uvarint()
-			if cursor.err != nil || i != 0 && (delta == 0 || delta < extentBytes) || previousExtent > ^uint64(0)-delta {
+			if cursor.err != nil || previousPhysical > ^uint64(0)-delta {
 				return nil, ErrCorrupt
 			}
-			previousExtent += delta
-			extentBytes = cursor.uvarint()
-			if cursor.err != nil || previousExtent > sealedMaxSegmentBytes || extentBytes > sealedMaxSegmentBytes-previousExtent {
+			sameLZ4Wave := i != 0 && isLZ4 && frameOffset != 0 && delta == 0
+			if i != 0 && !sameLZ4Wave && (delta == 0 || delta < previousPhysicalBytes) {
 				return nil, ErrCorrupt
+			}
+			previousPhysical += delta
+			if isLZ4 {
+				frameOffset = previousPhysical
+				previousExtent = cursor.uvarint()
+				extentBytes = cursor.uvarint()
+				if cursor.err != nil || frameOffset < segmentHeaderBytes || frameOffset > sealedMaxSegmentBytes-waveLZ4HeaderBytes || previousExtent < 72 || previousExtent > maxRecordBytes || extentBytes > maxRecordBytes-previousExtent {
+					return nil, ErrCorrupt
+				}
+				previousPhysicalBytes = waveLZ4HeaderBytes
+			} else {
+				frameOffset = 0
+				previousExtent = previousPhysical
+				extentBytes = cursor.uvarint()
+				if cursor.err != nil || previousExtent > sealedMaxSegmentBytes || extentBytes > sealedMaxSegmentBytes-previousExtent {
+					return nil, ErrCorrupt
+				}
+				previousPhysicalBytes = extentBytes
 			}
 			extentID = cursor.uvarint()
 			previousDataEnd = 0
 			cursor.fixed(batchID[:])
-		} else if i == 0 {
+		} else if i == 0 || isLZ4 != (frameOffset != 0) {
 			return nil, ErrCorrupt
 		}
 		dataOffset := cursor.uvarint()
@@ -545,7 +634,7 @@ func decodeRoutePayload(src []byte, count uint32, dst []routeEntry) ([]routeEntr
 		if cursor.err != nil || dataOffset < previousDataEnd || dataOffset > extentBytes || dataBytes > extentBytes-dataOffset {
 			return nil, ErrCorrupt
 		}
-		dst[i] = routeEntry{Term: term, Type: uint16(flags & 0x0f), ExtentOffset: previousExtent, ExtentBytes: extentBytes, ExtentID: extentID, DataOffset: dataOffset, DataBytes: dataBytes, BatchID: batchID}
+		dst[i] = routeEntry{Term: term, Type: uint16(flags & 0x0f), ExtentOffset: previousExtent, ExtentBytes: extentBytes, ExtentID: extentID, DataOffset: dataOffset, DataBytes: dataBytes, FrameOffset: frameOffset, BatchID: batchID}
 		previousTerm = term
 		previousDataEnd = dataOffset + dataBytes
 	}

@@ -20,7 +20,8 @@ func decodeRunDirectory(src []byte, count uint64) ([]sealedGroupRun, error) {
 }
 
 func decodeWaveFrame(frame []byte, expectedSequence uint64) (WaveID, [32]byte, []ReadyBatch, error) {
-	return decodeWaveFrameForEngine(frame, expectedSequence, nil)
+	id, digest, batches, _, err := decodeWaveFrameForEngine(frame, expectedSequence, nil)
+	return id, digest, batches, err
 }
 
 func marshalMetadataSlot(dst []byte, slot metadataSlot, key [32]byte) error {
