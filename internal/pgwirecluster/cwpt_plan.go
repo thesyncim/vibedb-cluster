@@ -432,6 +432,7 @@ func (p *cwptColPlan) prepareStructural(raw *storeio.RawStreamView) error {
 			p.fsstEnds = ends
 			return p.planString(cwptOpFSSTText, cwptOpFSSTJSON, cwptOpFSSTJSONBBin)
 		}
+	case storeio.StructuralTemplate:
 	default:
 		return colwire.ErrCorrupt
 	}

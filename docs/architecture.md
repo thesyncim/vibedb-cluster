@@ -18,7 +18,7 @@
   - `vibemem v0.3.3`
   - `vibetin v0.4.0`
   - `vibevec v0.2.0`
-- **External Go modules:** `go.etcd.io/raft/v3 v3.7.0`, `golang.org/x/sys v0.51.0`, `google.golang.org/protobuf v1.36.11`, `github.com/cespare/xxhash/v2 v2.3.0`, `github.com/pierrec/lz4/v4 v4.1.28`.
+- **External Go modules:** `go.etcd.io/raft/v3 v3.7.0`, `golang.org/x/sys v0.51.0`, `google.golang.org/protobuf v1.36.11`, `github.com/cespare/xxhash/v2 v2.3.0`, `github.com/pierrec/lz4/v4 v4.1.35`.
 
 ### Forbidden Dependencies
 

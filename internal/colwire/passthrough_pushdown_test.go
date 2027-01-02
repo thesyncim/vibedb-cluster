@@ -104,7 +104,7 @@ func makeRichPushdownDocs(n int) (
 		if i%3 == 0 {
 			uidStr = strings.ToUpper(uidStr)
 		}
-		ip4Addr := netip.AddrFrom4([4]byte{10, byte(i % 200), byte((i * 7) % 256), byte((i * 13) % 256)})
+		ip4Addr := netip.AddrFrom4([4]byte{byte(10 + (i % 200)), byte((i * 7) % 256), byte((i * 13) % 256), byte((i * 29) % 256)})
 		var b16 [16]byte
 		binary.BigEndian.PutUint64(b16[0:8], rng.Uint64())
 		binary.BigEndian.PutUint64(b16[8:16], rng.Uint64())
