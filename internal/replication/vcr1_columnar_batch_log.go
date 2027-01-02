@@ -7,6 +7,8 @@ import (
 	"hash/crc32"
 	"slices"
 
+	"github.com/thesyncim/vibecodec/structuralfsst"
+	"github.com/thesyncim/vibecodec/templatepage"
 	"github.com/thesyncim/vibekit/crc32c"
 )
 
@@ -15,7 +17,7 @@ import (
 // columnar streams:
 //   - Bitpacked 2-bit op-kind stream
 //   - Delta+FOR / FOR / RLE / Const / Raw uint64 streams for PKs, LSNs, and int64 columns
-//   - Const / RLE / Dictionary / Raw length-prefixed streams for string columns
+//   - Const / RLE / Dictionary / UUID / Template / FSST / Raw streams for string columns
 //   - Per-column packed null masks (omitted when a column has no NULLs)
 //   - Castagnoli CRC32C integrity trailer over header + all sections
 //
@@ -75,11 +77,16 @@ const (
 	vcrIntEncRaw      uint8 = 4
 
 	// String stream encodings (stored in column dir encMode byte).
-	vcrStrEncEmpty uint8 = 0 // 0 rows or all nulls (0 bytes payload)
-	vcrStrEncConst uint8 = 1
-	vcrStrEncRLE   uint8 = 2
-	vcrStrEncDict  uint8 = 3
-	vcrStrEncRaw   uint8 = 4
+	vcrStrEncEmpty    uint8 = 0 // 0 rows or all nulls (0 bytes payload)
+	vcrStrEncConst    uint8 = 1
+	vcrStrEncRLE      uint8 = 2
+	vcrStrEncDict     uint8 = 3
+	vcrStrEncRaw      uint8 = 4
+	vcrStrEncUUID     uint8 = 5 // binary 16-byte canonical UUIDs via vibecodec/structural
+	vcrStrEncTemplate uint8 = 6 // VTP1 pattern-template page via vibecodec/templatepage
+	vcrStrEncFSST     uint8 = 7 // VS v1 FSST string column via vibecodec/structuralfsst
+
+	vcrMaxDecodedColBytes = 64 << 20 // anti-zip-bomb ceiling for materialized FSST columns
 )
 
 var (
@@ -252,17 +259,27 @@ type vcrSpan struct {
 // VCRScratch holds reusable caller-owned scratch buffers so EncodeVCR1Into and
 // DecodeVCR1 perform 0 B/op, 0 allocs/op warm.
 type VCRScratch struct {
-	u64Buf    []uint64
-	packBuf   []uint64
-	dictSlots [vcrDictHashSize]vcrDictSlot
-	dictUsed  []uint16 // indices of occupied slots for O(unique) reset!
-	dictSpans []vcrSpan
-	codes     []uint32
-	nullOffs  []uint32
-	colFlags  []uint8
-	colModes  []uint8
-	dataOffs  []uint32
-	dataLens  []uint32
+	u64Buf     []uint64
+	packBuf    []uint64
+	dictSlots  [vcrDictHashSize]vcrDictSlot
+	dictUsed   []uint16 // indices of occupied slots for O(unique) reset!
+	dictSpans  []vcrSpan
+	codes      []uint32
+	nullOffs   []uint32
+	colFlags   []uint8
+	colModes   []uint8
+	dataOffs   []uint32
+	dataLens   []uint32
+	candBuf    []byte
+	bestBuf    []byte
+	nonNullBuf [][]byte
+	strArena   []byte
+	strEnds    []int
+	tplRows    [][]byte
+	tplScratch *templatepage.EncodeScratch
+	tplPage    *templatepage.Page
+	fsstSc     *structuralfsst.Scratch
+	fsstCol    *structuralfsst.Column
 }
 
 // EncodeVCR1Into encodes batch as a VCR1 columnar delta-encoded frame appended
@@ -549,6 +566,7 @@ func (dst *VCRBatchView) DecodeVCR1(frame []byte, scratch *VCRScratch) error {
 	}
 
 	// 3. Validate & decode column directory, null masks, and data payloads.
+	scratch.strArena = scratch.strArena[:0]
 	nullSec := frame[nullOff:dataOff]
 	dataSec := frame[dataOff:payloadEnd]
 	dirSec := frame[schemaOff:nullOff]
