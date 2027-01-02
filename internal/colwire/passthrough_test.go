@@ -88,8 +88,8 @@ func TestStripePassthroughRoundTrip(t *testing.T) {
 		t.Fatalf("ExtractRawColumnStreams: ok=%v rows=%d cols=%d", ok, rows, len(streams))
 	}
 
-	// Verify we actually exercised FOR/Delta, Dict, Timestamp, UUID, IP, and FSST.
-	var sawInt, sawDict, sawTS, sawUUID, sawIP, sawFSST bool
+	// Verify we actually exercised FOR/Delta, Dict, Timestamp, UUID, IP, and Template.
+	var sawInt, sawDict, sawTS, sawUUID, sawIP, sawTemplate bool
 	for _, s := range streams {
 		switch s.Kind {
 		case storeio.RawStreamFOR, storeio.RawStreamDelta, storeio.RawStreamDeltaPack,
@@ -105,14 +105,14 @@ func TestStripePassthroughRoundTrip(t *testing.T) {
 				sawUUID = true
 			case storeio.StructuralIP:
 				sawIP = true
-			case storeio.StructuralFSST:
-				sawFSST = true
+			case storeio.StructuralTemplate:
+				sawTemplate = true
 			}
 		}
 	}
-	if !sawInt || !sawDict || !sawTS || !sawUUID || !sawIP || !sawFSST {
-		t.Fatalf("missing expected stream kinds: int=%v dict=%v ts=%v uuid=%v ip=%v fsst=%v",
-			sawInt, sawDict, sawTS, sawUUID, sawIP, sawFSST)
+	if !sawInt || !sawDict || !sawTS || !sawUUID || !sawIP || !sawTemplate {
+		t.Fatalf("missing expected stream kinds: int=%v dict=%v ts=%v uuid=%v ip=%v template=%v",
+			sawInt, sawDict, sawTS, sawUUID, sawIP, sawTemplate)
 	}
 
 	// Encode two back-to-back frames to verify framing continuation.
