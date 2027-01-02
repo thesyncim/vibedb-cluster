@@ -94,6 +94,9 @@ type RelationBatchIterator struct {
 
 // RelationBatches returns a fresh iterator positioned before the first batch.
 func (v CommandView) RelationBatches() RelationBatchIterator {
+	if v.kind == CommandColumnarVCSD {
+		return RelationBatchIterator{}
+	}
 	b := v.relationBytes
 	return RelationBatchIterator{
 		remaining: v.relationCount,

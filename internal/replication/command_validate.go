@@ -24,6 +24,9 @@ func validateCommandAuthority(kind CommandKind, class CommandAuthorityClass) err
 			!commandKindIsSessionLifecycle(kind)) {
 		return semantic("execution-pin authority class")
 	}
+	if kind == CommandColumnarVCSD && !IsDataAuthority(class) {
+		return semantic("columnar VCSD authority class")
+	}
 	return nil
 }
 
@@ -44,6 +47,9 @@ func validateCommandHeader(command Command) error {
 	}
 	if command.Kind != CommandSplitCaptureRetire && len(command.SplitCaptureRetire) != 0 {
 		return semantic("unrelated split capture retirement payload")
+	}
+	if command.Kind != CommandColumnarVCSD && len(command.ColumnarVCSD) != 0 {
+		return semantic("unrelated columnar VCSD payload")
 	}
 	if err := validateCommandAuthority(command.Kind, command.AuthorityClass); err != nil {
 		return err
@@ -144,6 +150,14 @@ func validateCommandHeader(command Command) error {
 		}
 		if _, err := splitcapture.OpenRetire(command.SplitCaptureRetire); err != nil {
 			return semantic("split capture retirement")
+		}
+	case CommandColumnarVCSD:
+		if !IsDataAuthority(command.AuthorityClass) || len(command.Batches) != 0 ||
+			!command.hasNoControlPayloads() || len(command.ColumnarVCSD) == 0 {
+			return semantic("columnar VCSD command payload or authority")
+		}
+		if _, err := OpenColumnarVCSDPayload(command.ColumnarVCSD); err != nil {
+			return err
 		}
 	default:
 		return semantic("unknown command kind")

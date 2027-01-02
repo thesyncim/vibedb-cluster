@@ -122,6 +122,9 @@ type Command struct {
 	Batches []RelationMutationBatch
 	// RetainedPrune is present only for CommandRetainedPrune.
 	RetainedPrune RetainedPruneProof
+	// ColumnarVCSD is one canonical VRCS pre-encoded columnar VCSD stripe
+	// payload, present only for CommandColumnarVCSD.
+	ColumnarVCSD []byte
 }
 
 // CommandView is a checksum- and semantics-validated borrowed command. Its
@@ -166,6 +169,8 @@ type CommandView struct {
 	routeGateBytes        []byte
 	executionPinBytes     []byte
 	splitCaptureBytes     []byte
+	columnarVCSDBytes     []byte
+	columnarVCSD          ColumnarVCSDView
 	retainedPrune         RetainedPruneProof
 	relationBytes         []byte
 	mutationCount         uint32
@@ -310,6 +315,25 @@ func (v CommandView) OpenSplitCaptureActivation() (splitcapture.View, error) {
 // prune command. Other command kinds return ok=false.
 func (v CommandView) RetainedPruneProof() (RetainedPruneProof, bool) {
 	return v.retainedPrune, v.kind == CommandRetainedPrune && v.retainedPrune.Valid()
+}
+
+// ColumnarVCSDBytes returns the exact validated VRCS payload, borrowing the
+// outer command envelope. Other command kinds return nil.
+func (v CommandView) ColumnarVCSDBytes() []byte {
+	if v.kind != CommandColumnarVCSD {
+		return nil
+	}
+	return v.columnarVCSDBytes[:len(v.columnarVCSDBytes):len(v.columnarVCSDBytes)]
+}
+
+// OpenColumnarVCSD returns the already outer-validated VRCS view without
+// reallocation or re-hashing. For raw unvalidated payloads use
+// OpenColumnarVCSDPayload.
+func (v CommandView) OpenColumnarVCSD() (ColumnarVCSDView, error) {
+	if v.kind != CommandColumnarVCSD || len(v.columnarVCSDBytes) < ColumnarVCSDHeaderBytes {
+		return ColumnarVCSDView{}, ErrEnvelopeSemantic
+	}
+	return v.columnarVCSD, nil
 }
 
 // ExecutionPinAuthorityDigest returns the portable authority witness sealed in

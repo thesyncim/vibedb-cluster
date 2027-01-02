@@ -77,6 +77,10 @@ func OpenCommand(src []byte) (CommandView, error) {
 		if authorityClass != CommandAuthorityTopology || !emptyRelations {
 			return CommandView{}, semantic("split capture command header")
 		}
+	case CommandColumnarVCSD:
+		if !IsDataAuthority(authorityClass) || !validNonEmptyRelations || relationCount != 1 {
+			return CommandView{}, semantic("columnar VCSD command header")
+		}
 	}
 
 	view := CommandView{kind: kind, AuthorityClass: authorityClass, compactBatches: flags == commandFlagCompactBatches}
@@ -279,6 +283,16 @@ func OpenCommand(src []byte) (CommandView, error) {
 			return CommandView{}, semantic("split capture retirement body")
 		}
 		view.splitCaptureBytes = payload
+	case CommandColumnarVCSD:
+		vcsd, err := OpenColumnarVCSDPayload(payload)
+		if err != nil {
+			return CommandView{}, err
+		}
+		if vcsd.Relation != inlineRelationID || vcsd.RowCount != count {
+			return CommandView{}, semantic("columnar VCSD header disagrees with command envelope")
+		}
+		view.columnarVCSDBytes = payload
+		view.columnarVCSD = vcsd
 	}
 	view.raw = src[:len(src):len(src)]
 	view.mutationCount = count
